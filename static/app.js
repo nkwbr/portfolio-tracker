@@ -683,10 +683,10 @@ function renderOptions(){
 }
 function renderInfo(){
   return`<div class="card">
-    <h3>📊 Portfolio Tracker — V1.1</h3>
+    <h3>📊 Portfolio Tracker — V2.0</h3>
     <div style="display:flex;flex-direction:column;gap:6px;font-size:13px;margin-bottom:28px">
-      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Version</span><span>v1.1</span></div>
-      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Date</span><span>2026/07/16</span></div>
+      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Version</span><span>v2.0</span></div>
+      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Date</span><span>2026/07/22</span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">Author</span><span>nkwbr</span></div>
     </div>
     <div style="border-top:1px solid var(--border);padding-top:20px">
