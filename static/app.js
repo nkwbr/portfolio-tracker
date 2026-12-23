@@ -53,8 +53,20 @@ function getTheme(){return localStorage.getItem('pt-theme')||'bold';}
 function applyTheme(){document.documentElement.setAttribute('data-theme',getTheme());}
 
 // API
+// apiJson — lève une erreur portant le message du serveur dès que la réponse n'est pas un succès.
+// Sans ce test, un refus passerait pour une réussite, ou remplacerait DATA par undefined.
+async function apiJson(url,opts){
+  const r=await fetch(url,opts);
+  let j=null;try{j=await r.json();}catch(e){}
+  if(!r.ok||!j){
+    const err=new Error((j&&j.error)||'HTTP '+r.status);
+    err.info=j||{};throw err;
+  }
+  return j;
+}
 async function loadData(){
-  const r=await fetch('/api/data');DATA=await r.json();
+  try{DATA=await apiJson('/api/data');}
+  catch(e){DATA=null;renderLoadError(e);return;}
   if(!DATA.settings)DATA.settings={currency:'eur'};
   if(!DATA.settings.brokers)DATA.settings.brokers=[];
   if(!DATA.settings.classes)DATA.settings.classes=[];
@@ -99,8 +111,33 @@ async function loadData(){
   render();
 }
 async function saveData(){
-  await fetch('/api/data',{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify(DATA)});
+  try{
+    await apiJson('/api/data',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(DATA)});
+  }catch(e){
+    toast('❌ NOT SAVED: '+e.message+'. Before reloading, use Options → Export JSON to keep what is on screen.','#7f1d1d');
+  }
+}
+// Écran affiché quand les données n'ont pas pu être chargées : DATA reste null, donc rien
+// n'est modifiable ni enregistrable. Jamais de portefeuille vide à la place.
+function renderLoadError(e){
+  const info=e.info||{};
+  const unreadable=info.code==='DATA_UNREADABLE';
+  document.getElementById('tabs').innerHTML='';
+  document.getElementById('app').innerHTML=unreadable
+    ?`<div class="card"><h3>⛔ ${esc(info.file)} cannot be read</h3>
+      <div style="font-size:13px;line-height:1.6;max-width:720px">
+        <p style="margin-bottom:10px">The file exists but its content is not usable. Nothing was loaded, and <b>nothing will be saved</b> while it stays in this state. The file has not been modified.</p>
+        <p class="mono" style="color:var(--red);margin-bottom:14px">${esc(info.detail)}</p>
+        <p style="margin-bottom:6px"><b>Restore a backup:</b> import a file made with Export JSON. The unreadable file is first copied next to it, never deleted.</p>
+        <p style="margin-bottom:16px"><b>Or repair the file by hand</b> (often an extra or missing comma), then click Retry.</p>
+        <button class="btn btn-blue" onclick="document.getElementById('impF').click()">📤 Import JSON</button>
+        <button class="btn btn-ghost" style="margin-left:8px" onclick="loadData()">🔄 Retry</button>
+        <input type="file" id="impF" accept=".json" style="display:none" onchange="importJSON(this)">
+      </div></div>`
+    :`<div class="card"><h3>⛔ Data could not be loaded</h3>
+      <p style="font-size:13px;margin-bottom:14px">${esc(e.message)}</p>
+      <button class="btn btn-ghost" onclick="loadData()">🔄 Retry</button></div>`;
 }
 async function quitApp(){
   if(!(await showConfirm('Stop the server?')))return;
@@ -117,8 +154,7 @@ async function syncScope(scope){
   const lbl={all:'all prices',cto:'Securities prices',crypto:'Crypto prices'};
   toast('⏳ Sync '+lbl[scope]+'…','#1d4ed8');
   try{
-    const r=await fetch('/api/sync'+(scope==='all'?'':'/'+scope));
-    const j=await r.json();DATA=j.data;
+    const j=await apiJson('/api/sync'+(scope==='all'?'':'/'+scope));DATA=j.data;
     const ns=j.stocks_ok.length,nf=j.stocks_fail.length;
     const nc=j.crypto_ok.length,ncf=j.crypto_fail.length;
     let parts=[];
@@ -129,9 +165,10 @@ async function syncScope(scope){
     if(!ok&&nf>0) parts=['Yahoo inaccessible — pip install yfinance --break-system-packages'];
     toast((ok?'✅ ':'⚠ ')+parts.join(' | '),ok?'#166534':'#7f1d1d');
     render();
-  }catch(e){toast('❌ Network error: '+e.message,'#7f1d1d');}
+  }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
 }
 async function syncAll(){
+  if(!DATA){toast('⚠️ No data loaded','#7f1d1d');return;}
   await syncScope('all');
   await syncHistoFx();
   if((DATA.ctoTrades||[]).length) await syncFx('ctoTrades');
@@ -489,14 +526,17 @@ function calcPos(p,trades=[]){
   for(const e of events){
     solde+=e.amount;
     if(solde<soldeMin)soldeMin=solde;
-    if(solde<0&&breachDate==null)breachDate=e.date;  // première date où le solde devient négatif
+    if(solde<-QTY_EPS&&breachDate==null)breachDate=e.date;  // première date où le solde devient négatif
   }
 
-  // Dès soldeMin < 0 (brèche locale) OU remaining < 0 : aucun calcul sur quantité négative.
-  const unavail=remaining<0||soldeMin<0;
+  // Brèche locale OU solde final négatif, à QTY_EPS près : aucun calcul sur quantité négative.
+  // Même tolérance que le bandeau temporel : avec un test strict, un résidu de −1e-16 vidait la
+  // valorisation et sortait la position des KPI sans qu'aucun signal ne s'allume.
+  const unavail=remaining<-QTY_EPS||soldeMin<-QTY_EPS;
+  const held=Math.max(remaining,0);                  // jamais un montant calculé sur un résidu négatif
   // investedRemaining : DÉJÀ en devise de reporting (dérive de wacBase). Ne jamais ré-envelopper dans convert().
-  const investedRemaining=(wacBase!=null&&!unavail)?remaining*wacBase:null;
-  const valo=unavail?null:(p.livePrice?remaining*p.livePrice:0);   // en devise NATIVE
+  const investedRemaining=(wacBase!=null&&!unavail)?held*wacBase:null;
+  const valo=unavail?null:(p.livePrice?held*p.livePrice:0);   // en devise NATIVE
   const valoBase=(valo!=null&&p.currency)?convert(valo,p.currency,getCur().code):null;
   const gp=(valoBase!=null&&investedRemaining!=null)?valoBase-investedRemaining:null;
   const evol=(gp!=null&&investedRemaining>0)?gp/investedRemaining:null;
@@ -910,13 +950,47 @@ function exportJSON(){
   const a=document.createElement('a');a.href=URL.createObjectURL(b);
   a.download='portfolio_data.json';a.click();
 }
-function importJSON(input){
+// Miroir de portfolio_format_error (portfolio_tracker.py) — à modifier dans les deux fichiers.
+function portfolioFormatError(d){
+  const isObj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+  const isRows=x=>Array.isArray(x)&&x.every(isObj);
+  if(!isObj(d))return 'not a portfolio file';
+  for(const k of ['cto','crypto','historique'])if(!(k in d))return 'not a portfolio file ("'+k+'" is missing)';
+  for(const k of ['cto','crypto','historique','ctoTrades','cryptoTrades'])
+    if(k in d&&!isRows(d[k]))return '"'+k+'" is not a list of entries';
+  for(const k of ['cto','crypto'])
+    if(d[k].some(p=>'purchases' in p&&!isRows(p.purchases)))return '"'+k+'" contains an invalid purchase list';
+  if('settings' in d&&!isObj(d.settings))return '"settings" is invalid';
+  return null;
+}
+function portfolioSummary(d){
+  return (d.cto.length+d.crypto.length)+' positions, '
+    +((d.ctoTrades||[]).length+(d.cryptoTrades||[]).length)+' sales, '
+    +d.historique.length+' history rows';
+}
+// Aucune donnée n'est touchée avant la confirmation. DATA est ensuite relu depuis le serveur
+// (loadData), ce qui applique aussi les migrations à un export ancien.
+async function importJSON(input){
   const f=input.files[0];if(!f)return;
-  const r=new FileReader();r.onload=e=>{
-    try{DATA=JSON.parse(e.target.result);saveData();render();
-      toast('✅ Data imported','#166534');
-    }catch(err){toast('❌ Invalid JSON','#7f1d1d');}
-  };r.readAsText(f);
+  let d;
+  try{d=JSON.parse(await f.text());}
+  catch(e){toast('❌ Invalid JSON, nothing imported','#7f1d1d');return;}
+  finally{input.value='';}   // permet de choisir à nouveau le même fichier
+  const bad=portfolioFormatError(d);
+  if(bad){toast('❌ Nothing imported: '+bad,'#7f1d1d');return;}
+  const msg=DATA
+    ?'Replace ALL current data?\n\nCurrent: '+portfolioSummary(DATA)+'\n'+f.name+': '+portfolioSummary(d)
+      +'\n\nThis cannot be undone. Cancel and use Export JSON first if you need a copy.'
+    :'Restore from '+f.name+'?\n\n'+portfolioSummary(d)+'\n\nThe unreadable file is copied first, not deleted.';
+  if(!(await showConfirm(msg)))return;
+  let res;
+  try{
+    res=await apiJson('/api/import',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});
+  }catch(e){toast('❌ Import failed: '+e.message,'#7f1d1d');return;}
+  pendingSettings=null;expanded={};
+  await loadData();
+  toast('✅ Data imported'+(res.kept?'. Previous file kept as '+res.kept:''),'#166534');
 }
 
 // shouldShowFxBanner — conditions strictement FX, indépendantes (spec Dashboard §4.5).
@@ -1472,14 +1546,13 @@ async function syncFx(key){
   const scope=key==='ctoTrades'?'cto':'crypto';
   toast('⏳ Syncing FX rates '+scope.toUpperCase()+'…','#1d4ed8');
   try{
-    const r=await fetch('/api/syncfx/'+scope);
-    const j=await r.json();DATA=j.data;
+    const j=await apiJson('/api/syncfx/'+scope);DATA=j.data;
     const n=j.fx_ok.length,f=j.fx_fail.length;
     const ok=n>0||f===0;
     toast((ok?'✅ ':'⚠ ')+'FX rates: '+n+' OK'+(f?' / '+f+' failed':''),
           ok?'#166534':'#7f1d1d');
     render();
-  }catch(e){toast('❌ Network error: '+e.message,'#7f1d1d');}
+  }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
 }
 
 // Sync FX des lots d'achat (purchases[]) — symétrique de syncFx (Sales).
@@ -1491,26 +1564,24 @@ async function syncLotFx(type){
   }
   toast('⏳ Syncing lot FX rates '+type.toUpperCase()+'…','#1d4ed8');
   try{
-    const r=await fetch('/api/syncfx/'+type+'-purchases');
-    const j=await r.json();DATA=j.data;
+    const j=await apiJson('/api/syncfx/'+type+'-purchases');DATA=j.data;
     const n=j.fx_ok.length,f=j.fx_fail.length;
     const ok=n>0||f===0;
     toast((ok?'✅ ':'⚠ ')+'Lot FX rates: '+n+' OK'+(f?' / '+f+' failed':''),
           ok?'#166534':'#7f1d1d');
     render();
-  }catch(e){toast('❌ Network error: '+e.message,'#7f1d1d');}
+  }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
 }
 
 async function syncHistoFx(){
   toast('⏳ Syncing History FX rates…','#1d4ed8');
   try{
-    const r=await fetch('/api/syncfx/historique');
-    const j=await r.json();DATA=j.data;
+    const j=await apiJson('/api/syncfx/historique');DATA=j.data;
     const n=j.fx_ok,f=j.fx_fail;
     const ok=n>0||f===0;
     toast((ok?'✅ ':'⚠ ')+'History FX: '+n+' OK'+(f?' / '+f+' failed':''),ok?'#166534':'#7f1d1d');
     render();
-  }catch(e){toast('❌ Network error: '+e.message,'#7f1d1d');}
+  }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
 }
 // [v2.0] manualHistoFx — applique un taux manuel saisi dans le champ « FX rate (manual) » de
 // histoDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; no-op si égal au taux courant arrondi

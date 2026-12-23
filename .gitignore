@@ -1,5 +1,7 @@
 # Données personnelles — ne jamais commiter
 portfolio_data.json
+portfolio_data.json.tmp
+portfolio_data.unreadable-*.json
 
 # Workflow dev — fichiers de session Claude
 .dev-mode/

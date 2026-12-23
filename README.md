@@ -117,7 +117,11 @@ Full user documentation available in-app at `http://localhost:8080/docs`.
 
 All data is saved in `portfolio_data.json` in the project folder.
 This file is generated at first launch and stays on the local machine only.
-It can be backed up manually or exported as CSV from the Options tab.
+It can be backed up (Export JSON) or exported as CSV from the Options tab.
+
+If the file exists but cannot be read, the app says so and saves nothing until
+it is repaired or a backup is restored with Import JSON. The unreadable file is
+kept as `portfolio_data.unreadable-<date>.json`.
 
 ---
 

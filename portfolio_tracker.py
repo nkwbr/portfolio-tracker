@@ -8,7 +8,7 @@
 ╚══════════════════════════════════════════════════════════════╝
 """
 import http.server, http.cookiejar, json, os, urllib.request, urllib.parse
-import webbrowser, threading, ssl, csv, zipfile, io
+import webbrowser, threading, ssl, csv, zipfile, io, copy, shutil
 from pathlib import Path
 from datetime import datetime
 
@@ -19,6 +19,11 @@ from datetime import datetime
 PORT = 8080
 DATA_FILE = Path(__file__).parent / "portfolio_data.json"
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Miroir Python de QTY_DECIMALS / QTY_EPS (static/app.js) : tolérance unique de toute
+# comparaison portant sur une QUANTITÉ, jamais sur un montant. À modifier dans les deux fichiers.
+QTY_DECIMALS = 6
+QTY_EPS = 0.5 * 10 ** -QTY_DECIMALS
 
 DEFAULT_DATA = {
     "settings": {
@@ -34,11 +39,54 @@ DEFAULT_DATA = {
     "ctoDivs": []
 }
 
+class DataFileError(Exception):
+    """portfolio_data.json existe mais n'est pas exploitable."""
+
+# Miroir JS : portfolioFormatError (static/app.js) — à modifier dans les deux fichiers.
+def portfolio_format_error(data):
+    """Contrôle de structure minimal : None si `data` est un portefeuille, sinon le motif (EN).
+    Seules les clés sans lesquelles l'interface ne peut rien afficher sont obligatoires ;
+    les autres restent facultatives (fichiers antérieurs)."""
+    if not isinstance(data, dict):
+        return "not a portfolio file"
+    for key in ("cto", "crypto", "historique"):
+        if key not in data:
+            return f'not a portfolio file ("{key}" is missing)'
+    for key in ("cto", "crypto", "historique", "ctoTrades", "cryptoTrades"):
+        rows = data.get(key, [])
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            return f'"{key}" is not a list of entries'
+    for key in ("cto", "crypto"):
+        for pos in data[key]:
+            lots = pos.get("purchases", [])
+            if not isinstance(lots, list) or not all(isinstance(l, dict) for l in lots):
+                return f'"{key}" contains an invalid purchase list'
+    if not isinstance(data.get("settings", {}), dict):
+        return '"settings" is invalid'
+    return None
+
+def _reject_constant(name):
+    # NaN / Infinity : acceptés par Python, refusés par JSON.parse côté navigateur.
+    raise ValueError(f"invalid number {name}")
+
+# Fichier ABSENT = premier lancement → portefeuille vide. Fichier PRÉSENT mais inexploitable
+# → DataFileError, jamais DEFAULT_DATA : un portefeuille vide affiché à sa place serait
+# enregistré par-dessus l'original à la première modification.
 def load_data():
-    if DATA_FILE.exists():
-        try: return json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        except: pass
-    return DEFAULT_DATA
+    try:
+        raw = DATA_FILE.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return copy.deepcopy(DEFAULT_DATA)
+    except (OSError, ValueError) as e:
+        raise DataFileError(str(e)) from e
+    try:
+        data = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as e:
+        raise DataFileError(str(e)) from e
+    reason = portfolio_format_error(data)
+    if reason:
+        raise DataFileError(reason)
+    return data
 
 # Écriture atomique : le JSON est d'abord écrit intégralement dans un fichier
 # temporaire du même dossier (même système de fichiers), synchronisé sur disque,
@@ -47,14 +95,44 @@ def load_data():
 # Le nom du .tmp est FIXE : ce n'est sûr que parce que HTTPServer est mono-thread
 # et ne traite qu'une requête à la fois. Passer à ThreadingHTTPServer imposerait
 # un nom temporaire unique par écriture.
-def save_data(data):
-    payload = json.dumps(data, indent=2, ensure_ascii=False)
+# Refuse d'écrire (DataFileError) tant que le fichier en place est inexploitable ; seul
+# import_data, qui en a fait une copie, passe outre.
+def save_data(data, replace_unreadable=False):
+    if not replace_unreadable:
+        load_data()
+    payload = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
     tmp = DATA_FILE.with_suffix(DATA_FILE.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(payload)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, DATA_FILE)
+
+def import_data(data):
+    """Remplace tout le portefeuille. Un fichier en place inexploitable est d'abord copié à côté :
+    si la copie échoue, l'import échoue et l'original reste intact. Une copie plutôt qu'un
+    renommage : à aucun moment DATA_FILE n'est absent, ce qui passerait pour un premier lancement.
+    Retourne le nom de la copie, ou None s'il n'y avait rien à mettre de côté."""
+    kept = None
+    try:
+        load_data()
+    except DataFileError:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        kept = DATA_FILE.with_name(f"{DATA_FILE.stem}.unreadable-{stamp}.json")
+        n = 1
+        while kept.exists():
+            n += 1
+            kept = DATA_FILE.with_name(f"{DATA_FILE.stem}.unreadable-{stamp}-{n}.json")
+        shutil.copy2(DATA_FILE, kept)
+    save_data(data, replace_unreadable=True)
+    return kept.name if kept else None
+
+def normalize_quote(price, currency):
+    """(prix, devise) bruts Yahoo → (prix, devise en minuscules). GBp (pence) → livres."""
+    if currency == "GBp":
+        price /= 100
+        currency = "GBP"
+    return {"price": price, "currency": currency.lower() if currency else None}
 
 def fetch_yahoo(tickers):
     result = {}
@@ -66,12 +144,7 @@ def fetch_yahoo(tickers):
                 info = yf.Ticker(t).fast_info
                 p = info.get("lastPrice") or info.get("regularMarketPrice")
                 if p:
-                    price = float(p)
-                    currency = info.get("currency")
-                    if currency == "GBp":
-                        price /= 100
-                        currency = "GBP"
-                    result[t] = {"price": price, "currency": currency.lower() if currency else None}
+                    result[t] = normalize_quote(float(p), info.get("currency"))
             except: pass
         if result:
             print(f"  yfinance: {len(result)}/{len(tickers)}")
@@ -93,12 +166,19 @@ def fetch_yahoo(tickers):
         if crumb and len(crumb) < 60:
             url = ("https://query1.finance.yahoo.com/v7/finance/quote"
                    f"?symbols={urllib.parse.quote(','.join(tickers))}"
-                   f"&crumb={urllib.parse.quote(crumb)}&fields=regularMarketPrice")
+                   f"&crumb={urllib.parse.quote(crumb)}&fields=regularMarketPrice,currency")
             data = json.loads(opener.open(urllib.request.Request(
                 url, headers={**H, "Referer": "https://finance.yahoo.com/"}), timeout=10).read())
             for q in data.get("quoteResponse", {}).get("result", []):
                 s, p = q.get("symbol", ""), q.get("regularMarketPrice")
-                if s and p: result[s] = {"price": float(p), "currency": None}
+                if not (s and p): continue
+                currency = q.get("currency")
+                # Londres cote en GBP, GBp ou USD : sans devise, le prix peut être 100 fois trop
+                # élevé. Il n'est pas enregistré, la position garde son dernier prix (« stale »).
+                if not currency and s.upper().endswith(".L"):
+                    print(f"  Yahoo: {s} ignored, no currency returned")
+                    continue
+                result[s] = normalize_quote(float(p), currency)
             print(f"  Yahoo crumb: {len(result)}/{len(tickers)}")
     except Exception as e:
         print(f"  Yahoo error: {e}")
@@ -255,7 +335,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def request_allowed(self):
+        """Réserve /api/* à la page servie par ce serveur. Sans ce contrôle, n'importe quel site
+        ouvert dans le navigateur peut écrire dans le portefeuille ou arrêter le serveur.
+          - Host : bloque un domaine externe redirigé vers 127.0.0.1 (DNS rebinding) ;
+          - Origin : envoyé par les navigateurs sur tout POST venant d'un autre site ;
+          - Sec-Fetch-Site : couvre les GET, dont ceux qui écrivent (/api/sync*, /api/quit).
+        Un appel hors navigateur (curl, script local) n'envoie pas ces deux derniers : accepté."""
+        host = (self.headers.get("Host") or "").lower()
+        if host not in (f"localhost:{PORT}", f"127.0.0.1:{PORT}"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.lower() != f"http://{host}":
+            return False
+        return self.headers.get("Sec-Fetch-Site", "none") in ("same-origin", "none")
+
+    def send_forbidden(self):
+        self.send_json({"code": "FORBIDDEN", "error":
+            f"Request refused: open the app at http://localhost:{PORT}"}, 403)
+
+    def send_unreadable(self, e):
+        self.send_json({"code": "DATA_UNREADABLE", "file": DATA_FILE.name, "detail": str(e),
+                        "error": f"{DATA_FILE.name} is unreadable, nothing was saved ({e})"}, 409)
+
     def do_GET(self):
+        if self.path.startswith("/api/") and not self.request_allowed():
+            self.send_forbidden(); return
         try:
             if self.path == "/" or self.path == "/index.html":
                 self.serve_static("index.html")
@@ -275,17 +380,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/api/export":        self.handle_export()
             elif self.path == "/docs":              self.serve_static("docs.html")
             else: self.send_response(404); self.end_headers()
+        except DataFileError as e:
+            print(f"\033[91m✗ GET {self.path} → {DATA_FILE.name} unreadable: {e}\033[0m")
+            self.send_unreadable(e)
         except Exception as e:
             print(f"\033[91m✗ GET {self.path} → {e}\033[0m")
             import traceback; traceback.print_exc()
             self.send_json({"error": str(e), "stocks_ok":[],"stocks_fail":[],"crypto_ok":[],"crypto_fail":[],"data":load_data()}, 500)
 
     def do_POST(self):
-        if self.path == "/api/data":
+        if self.path not in ("/api/data", "/api/import"):
+            self.send_response(404); self.end_headers(); return
+        if not self.request_allowed():
+            self.send_forbidden(); return
+        try:
             n = int(self.headers.get("Content-Length", 0))
-            save_data(json.loads(self.rfile.read(n).decode("utf-8")))
-            self.send_json({"ok": True})
-        else: self.send_response(404); self.end_headers()
+            data = json.loads(self.rfile.read(n).decode("utf-8"), parse_constant=_reject_constant)
+            reason = portfolio_format_error(data)
+        except (ValueError, RecursionError) as e:
+            reason = str(e)
+        if reason:
+            self.send_json({"code": "INVALID_DATA", "error": f"Invalid data, nothing was saved ({reason})"}, 400)
+            return
+        try:
+            if self.path == "/api/import":
+                self.send_json({"ok": True, "kept": import_data(data)})
+            else:
+                save_data(data)
+                self.send_json({"ok": True})
+        except DataFileError as e:
+            print(f"\033[91m✗ POST {self.path} → {DATA_FILE.name} unreadable: {e}\033[0m")
+            self.send_unreadable(e)
+        except OSError as e:
+            print(f"\033[91m✗ POST {self.path} → {e}\033[0m")
+            self.send_json({"code": "WRITE_FAILED", "error": f"Could not write {DATA_FILE.name} ({e})"}, 500)
 
     def handle_sync(self, scope="all"):
         data = load_data()
@@ -544,10 +672,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             sold_qty = sum((t.get('qSold') or 0) for t in trades if t.get('posId') == p.get('id'))
             remaining = tq - sold_qty
-            neg = remaining < 0
-            invested_remaining = remaining * wac_base if (wac_base is not None and not neg) else None
+            # Tolérance QTY_EPS, miroir de calcPos JS : un résidu flottant n'est pas un solde négatif.
+            neg = remaining < -QTY_EPS
+            held = max(remaining, 0)   # jamais un montant calculé sur un résidu négatif
+            invested_remaining = held * wac_base if (wac_base is not None and not neg) else None
             live = p.get('livePrice')
-            valo = None if neg else (remaining * live if live else 0)          # devise NATIVE
+            valo = None if neg else (held * live if live else 0)          # devise NATIVE
             valo_base = (convert_fx(valo, p.get('currency', ''), display_cur, fx)
                          if (valo is not None and p.get('currency')) else None)  # devise de reporting
             gp = (valo_base - invested_remaining) if (valo_base is not None and invested_remaining is not None) else None
