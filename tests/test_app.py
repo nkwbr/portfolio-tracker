@@ -36,23 +36,39 @@ class Staking(unittest.TestCase):
         r = run_js(crypto(archived=True), "await stakingDialog(1);" + LOTS)
         self.assertEqual((r["lots"], r["forms"], len(r["toasts"])), ([], [], 1))
 
-    def test_type_to_staking_needs_zero_cost(self):
-        data = crypto([lot("2025-01-01", 1, 10)])
-        r = run_js(data, "await lotDialog('crypto',1,0);" + LOTS, forms=[{"kind": "staking"}])
-        self.assertIn("no cost", r["errors"][0])
-        r = run_js(data, "await lotDialog('crypto',1,0);" + LOTS, forms=[{"kind": "staking", "price": ""}])
-        self.assertEqual((r["errors"], r["lots"][0]["kind"]), ([], "staking"))
+    def test_edit(self):
+        r = run_js(crypto([lot("2025-01-01", 1, 10), reward("2025-02-01", 0.03)]),
+                   "await stakingDialog(1,1);" + LOTS, forms=[{"date": "2025-02-02", "qty": "0.04"}])
+        self.assertEqual(r["forms"], [{"title": "Edit staking reward", "fields": ["date", "qty"],
+                                       "values": {"date": "2025-02-01", "qty": "0.03"}}])
+        edited = r["lots"][1]
+        self.assertEqual((edited["kind"], edited["date"], edited["qty"], edited["price"], edited["fees"]),
+                         ("staking", "2025-02-02", 0.04, 0, 0))
+        self.assertEqual(r["lots"][0], lot("2025-01-01", 1, 10))
 
-    def test_type_to_buy_removes_kind(self):
-        r = run_js(crypto([reward("2025-01-01", 1)]), "await lotDialog('crypto',1,0);" + LOTS, forms=[{"kind": "buy"}])
+    def test_edit_refused(self):
+        lots = [reward("2025-02-01", 0.03)]
+        r = run_js(crypto(lots), "await stakingDialog(1,0);" + LOTS, forms=[{"qty": "0"}])
+        self.assertEqual((r["lots"], len(r["errors"])), (lots, 1))
+
+    def test_each_kind_has_its_own_dialog(self):
+        data = crypto([lot("2025-01-01", 1, 10), reward("2025-02-01", 1)])
+        html = run_js(data, "expanded.crypto1=true;return renderSpot('crypto');")
+        self.assertIn("lotDialog('crypto',1,0)", html)
+        self.assertIn("stakingDialog(1,1)", html)
+        self.assertNotIn("lotDialog('crypto',1,1)", html)
+        r = run_js(data, "await lotDialog('crypto',1,0);" + LOTS, forms=[{"qty": "2"}])
+        self.assertEqual(r["forms"][0]["fields"], ["date", "qty", "price", "fees", "fxManual"])
         self.assertNotIn("kind", r["lots"][0])
-        self.assertNotIn("fxManual", r["forms"][0]["fields"])
 
-    def test_securities_lot_has_no_type(self):
+    def test_free_buy_needs_no_rate_field(self):
+        r = run_js(crypto([lot("2025-01-01", 1, 0)]), "await lotDialog('crypto',1,0);" + LOTS)
+        self.assertEqual(r["forms"][0]["fields"], ["date", "qty", "price", "fees"])
+
+    def test_securities_lot_has_no_kind(self):
         r = run_js(securities([lot("2025-01-01", 1, 10)]),
-                   "await lotDialog('cto',1,0);return {f:LOG.forms[0].fields,l:DATA.cto[0].purchases[0]};",
+                   "await lotDialog('cto',1,0);return {l:DATA.cto[0].purchases[0]};",
                    forms=[{"qty": "2"}])
-        self.assertNotIn("kind", r["f"])
         self.assertNotIn("kind", r["l"])
         self.assertEqual(r["l"]["qty"], 2)
 

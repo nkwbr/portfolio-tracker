@@ -1339,7 +1339,7 @@ function renderSpot(type){
             ${free?'—':`${fxIco(pu.fxRateSource)} ${pu.fxRate!=null?pu.fxRate.toFixed(2):'—'}`}
           </td>
           <td class="btn-col" style="white-space:nowrap">
-            <button class="btn btn-sm" onclick="lotDialog('${type}',${p.id},${i})" title="${isStaking(pu)?'Edit staking reward':'Edit buy'}">✏️</button>
+            <button class="btn btn-sm" onclick="${isStaking(pu)?`stakingDialog(${p.id},${i})`:`lotDialog('${type}',${p.id},${i})`}" title="${isStaking(pu)?'Edit staking reward':'Edit buy'}">✏️</button>
             <button class="btn btn-red btn-sm" onclick="delPurch('${type}',${p.id},${i})">✕</button>
           </td></tr>`;
       });
@@ -2044,12 +2044,9 @@ async function lotDialog(type,posId,lotIndex){
   if(isEdit&&!lot)return;
   const cur=pos.currency?pos.currency.toUpperCase():'?';
   const optCur=getCur().code.toUpperCase();
-  const staking=isEdit&&isStaking(lot);
-  const hasType=isEdit&&type==='crypto',hasFx=isEdit&&lotCost(lot)!==0;
+  const hasFx=isEdit&&lotCost(lot)!==0;
   const fxInitial=hasFx?fxPrefill(lot.fxRate):'';
   const fields=[
-    ...(hasType?[{key:'kind',label:'Type',type:'select',value:staking?'staking':'buy',
-      options:[{value:'buy',label:'Buy'},{value:'staking',label:'Staking reward'}]}]:[]),
     {key:'date',label:'Date',type:'date',value:lot?lot.date||'':''},
     {key:'qty',label:'Quantity',type:'number',value:lot&&lot.qty?lot.qty:''},
     {key:'price',label:'Unit price',type:'number',value:lot&&lot.price?lot.price:''},
@@ -2059,7 +2056,7 @@ async function lotDialog(type,posId,lotIndex){
   // et un lot de coût nul n'en a pas besoin.
   if(hasFx)fields.push({key:'fxManual',label:'FX rate ('+cur+'→'+optCur+', manual)',type:'number',value:fxInitial});
   const values=await showForm({
-    title:!isEdit?'Buy':staking?'Edit staking reward':'Edit buy',
+    title:isEdit?'Edit buy':'Buy',
     fields,
     validate:vals=>{
       if(!vals.date||!vals.date.trim())return 'A date is required.';                 // LOT_DATE_REQUIRED
@@ -2068,8 +2065,6 @@ async function lotDialog(type,posId,lotIndex){
       if(isNaN(q)||q<=0)return 'Quantity must be a number greater than 0.';          // LOT_QTY_INVALID
       if(vals.price!==''&&(isNaN(strictNum(vals.price))||strictNum(vals.price)<0))return 'Unit price must be a number ≥ 0.';
       if(vals.fees!==''&&(isNaN(strictNum(vals.fees))||strictNum(vals.fees)<0))return 'Fees must be a number ≥ 0.';
-      if(vals.kind==='staking'&&(strictNum(vals.price)>0||strictNum(vals.fees)>0))
-        return 'A staking reward has no cost: clear the price and fees, or choose Buy.';                // STAKING_HAS_COST
       if(hasFx&&vals.fxManual!==''&&(isNaN(strictNum(vals.fxManual))||strictNum(vals.fxManual)<=0))
         return 'FX rate must be a number greater than 0.';                            // FX_RATE_INVALID
       return null;
@@ -2077,22 +2072,29 @@ async function lotDialog(type,posId,lotIndex){
   });
   if(values==null)return;
   upPurch(type,posId,lotIndex,{date:values.date.trim(),qty:parseFloat(values.qty)||0,
-    price:parseFloat(values.price)||0,fees:parseFloat(values.fees)||0,kind:values.kind});
+    price:parseFloat(values.price)||0,fees:parseFloat(values.fees)||0});
   // FX manuel appliqué APRÈS upPurch : un taux saisi l'emporte sur l'invalidation liée au changement de date.
   if(hasFx&&fxTyped(values.fxManual,fxInitial))manualLotFx(type,posId,lotIndex,values.fxManual);
 }
 // ---- Staking (spec Income §4.1 à §4.5) ----
 // Une récompense est un lot de coût nul portant kind='staking'. `kind` n'existe que sur ces lots :
-// absent = achat. Il ne sert qu'à l'affichage et à l'export, jamais au calcul.
+// absent = achat. Il ne sert qu'à l'affichage et à l'export, jamais au calcul. Un lot ne change pas de
+// type : chaque type a sa popup, lotDialog pour un achat, stakingDialog pour une récompense.
 const isStaking=lot=>lot.kind==='staking';
 const stakedQty=pos=>(pos.purchases||[]).filter(isStaking).reduce((s,l)=>s+(l.qty||0),0);
-async function stakingDialog(posId){
+// stakingDialog — création si lotIndex omis, édition sinon. Un prix ou des frais présents dans un fichier
+// modifié à la main sont conservés tels quels : la popup ne les montre pas, elle ne les efface pas non plus.
+async function stakingDialog(posId,lotIndex){
   const pos=posById('crypto',posId);
   if(!pos)return;
   if(pos.archived===true){toast(ARCHIVED_READONLY_MSG,'#7f1d1d');return;}
+  const isEdit=lotIndex!=null;
+  const lot=isEdit?(pos.purchases||[])[lotIndex]:null;
+  if(isEdit&&!lot)return;
   const values=await showForm({
-    title:'Staking reward — '+(pos.name||'(unnamed)'),
-    fields:[{key:'date',label:'Date',type:'date',value:''},{key:'qty',label:'Quantity received',type:'number',value:''}],
+    title:isEdit?'Edit staking reward':'Staking reward — '+(pos.name||'(unnamed)'),
+    fields:[{key:'date',label:'Date',type:'date',value:lot?lot.date||'':''},
+      {key:'qty',label:'Quantity received',type:'number',value:lot&&lot.qty?lot.qty:''}],
     validate:vals=>{
       if(!vals.date.trim())return 'A date is required.';                              // LOT_DATE_REQUIRED
       if(vals.date.trim()>isoToday())return 'Date cannot be in the future.';          // LOT_DATE_FUTURE
@@ -2102,7 +2104,8 @@ async function stakingDialog(posId){
     }
   });
   if(values==null)return;
-  upPurch('crypto',posId,null,{date:values.date.trim(),qty:strictNum(values.qty),price:0,fees:0,kind:'staking'});
+  upPurch('crypto',posId,lotIndex,{date:values.date.trim(),qty:strictNum(values.qty),
+    price:lot?lot.price||0:0,fees:lot?lot.fees||0:0,kind:'staking'});
 }
 // [v3.0] manualFx — applique un taux de vente manuel saisi dans le champ « FX rate (manual) »
 // de saleDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; sinon fxRateSell=valeur,
