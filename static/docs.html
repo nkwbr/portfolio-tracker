@@ -649,8 +649,9 @@ li{margin:5px 0}
 <h3>Export / Import JSON</h3>
 <ul>
 <li><strong>Export</strong>: downloads <code>portfolio_data.json</code> — useful for backup or migration.</li>
-<li><strong>Import</strong>: loads an existing JSON file and overwrites the current data.</li>
+<li><strong>Import</strong>: checks that the file is a portfolio, asks for confirmation, then overwrites the current data.</li>
 </ul>
+<p>If <code>portfolio_data.json</code> exists but cannot be read, the app shows an error screen and saves nothing. From that screen, import a backup (the unreadable file is first copied as <code>portfolio_data.unreadable-&lt;date&gt;.json</code>), or repair the file by hand and click <strong>Retry</strong>.</p>
 <h3>Export CSV (ZIP)</h3>
 <p>Clicking <strong>Export</strong> generates an <code>export_YYYYMMDD.zip</code> file containing
 6 timestamped CSV files. See <a href="#15-csv-export">section 15</a> for full details.</p>
