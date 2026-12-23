@@ -848,7 +848,7 @@ function renderInfo(){
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">Version</span><span>v2.1</span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">Date</span><span>2026/09/21</span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">Author</span><span>CarpeDiem</span></div>
-      <div><span style="color:var(--text2);min-width:120px;display:inline-block">GitHub</span><span><a href="https://github.com/carpediem-tools/portfolio-tracker" target="_blank">carpediem-tools/portfolio-tracker</a></span></div>
+      <div><span style="color:var(--text2);min-width:120px;display:inline-block">GitHub</span><span><a href="https://github.com/nkwbr/portfolio-tracker" target="_blank">nkwbr/portfolio-tracker</a></span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">License</span><span>MIT</span></div>
     </div>
     <div style="border-top:1px solid var(--border);padding-top:20px">

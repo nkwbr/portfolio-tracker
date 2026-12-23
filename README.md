@@ -76,7 +76,7 @@ All external APIs are free, require no account and no subscription:
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/carpediem-tools/portfolio-tracker.git
+git clone https://github.com/nkwbr/portfolio-tracker.git
 cd portfolio-tracker
 python3 -m venv venv
 source venv/bin/activate
@@ -93,7 +93,7 @@ source venv/bin/activate && python3 portfolio_tracker.py
 ### Windows
 
 ```cmd
-git clone https://github.com/carpediem-tools/portfolio-tracker.git
+git clone https://github.com/nkwbr/portfolio-tracker.git
 cd portfolio-tracker
 python -m venv venv
 venv\Scripts\activate
