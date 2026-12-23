@@ -697,17 +697,20 @@ def export_files(data):
     def consolidated_totals(positions, trades):
         """KPIs consolidés v2.0 (§4.10 Securities) : positions valorisées
         (livePrice ET wacBase → invested_remaining non None). invested_remaining
-        déjà en devise de reporting (PAS de convert_fx) ; valo reste NATIVE (convert_fx)."""
+        déjà en devise de reporting (PAS de convert_fx). Valorisation None si une position du périmètre
+        n'est pas convertible au taux du jour, comme à l'écran (miroir de valoKnown JS)."""
         inv = val = 0.0
+        known = True
         for pos in positions:
             c = calc_pos(pos, trades, display_cur, fx)
             if not (pos.get('livePrice') and c['invested_remaining'] is not None):
                 continue
             inv += c['invested_remaining']
-            vv = convert_fx(c['valo'], pos.get('currency', ''), display_cur, fx)
-            if vv is not None:
-                val += vv
-        return round(inv, 2), round(val, 2)
+            if c['valo_base'] is not None:
+                val += c['valo_base']
+            elif c['valo'] != 0:
+                known = False
+        return round(inv, 2), round(val, 2) if known else None
 
     def realized_pnl(trades, pos_by_id):
         """Σ pnl_<CCY> (= gpOpt) des cessions complètes — même condition que calc_sortie_opts
@@ -726,18 +729,23 @@ def export_files(data):
     # Miroir de calcDivKpis (KPI Dividends) : somme des montants convertibles, orphelins compris.
     dividends = sum(a for a in map(dividend_amount, data.get('ctoDivs', [])) if a is not None)
 
+    def pnl_or_blank(val, inv):
+        return round(val - inv, 2) if val is not None else ""
+
+    all_known = sec_val is not None and cry_val is not None
+
     HEADERS_SUMMARY = ["metric", "value", "currency"]
     summary_rows = [
-        {"metric": "total_valuation",        "value": round(sec_val + cry_val, 2),               "currency": CCY},
-        {"metric": "securities_invested",     "value": sec_inv,                                    "currency": CCY},
-        {"metric": "securities_valuation",    "value": sec_val,                                    "currency": CCY},
-        {"metric": "securities_pnl",          "value": round(sec_val - sec_inv, 2),               "currency": CCY},
-        {"metric": "securities_realized_pnl", "value": realized_pnl(data.get('ctoTrades', []), cto_pos_by_id),   "currency": CCY},
-        {"metric": "cryptos_invested",        "value": cry_inv,                                    "currency": CCY},
-        {"metric": "cryptos_valuation",       "value": cry_val,                                    "currency": CCY},
-        {"metric": "cryptos_pnl",             "value": round(cry_val - cry_inv, 2),               "currency": CCY},
+        {"metric": "total_valuation",        "value": round(sec_val + cry_val, 2) if all_known else "", "currency": CCY},
+        {"metric": "securities_invested",     "value": sec_inv, "currency": CCY},
+        {"metric": "securities_valuation",    "value": sec_val if sec_val is not None else "", "currency": CCY},
+        {"metric": "securities_pnl",          "value": pnl_or_blank(sec_val, sec_inv), "currency": CCY},
+        {"metric": "securities_realized_pnl", "value": realized_pnl(data.get('ctoTrades', []), cto_pos_by_id), "currency": CCY},
+        {"metric": "cryptos_invested",        "value": cry_inv, "currency": CCY},
+        {"metric": "cryptos_valuation",       "value": cry_val if cry_val is not None else "", "currency": CCY},
+        {"metric": "cryptos_pnl",             "value": pnl_or_blank(cry_val, cry_inv), "currency": CCY},
         {"metric": "cryptos_realized_pnl",    "value": realized_pnl(data.get('cryptoTrades', []), crypto_pos_by_id),"currency": CCY},
-        {"metric": "securities_dividends",    "value": round(float(dividends), 2),                 "currency": CCY},
+        {"metric": "securities_dividends",    "value": round(float(dividends), 2), "currency": CCY},
     ]
     HEADERS_DIVIDENDS = ["id", "pos_id", "name", "ticker", "isin", "currency", "payment_date",
                          "amount", "fx_rate", "fx_rate_source", f"amount_{CCY}"]
