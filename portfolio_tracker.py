@@ -52,7 +52,7 @@ def portfolio_format_error(data):
     for key in ("cto", "crypto", "historique"):
         if key not in data:
             return f'not a portfolio file ("{key}" is missing)'
-    for key in ("cto", "crypto", "historique", "ctoTrades", "cryptoTrades"):
+    for key in ("cto", "crypto", "historique", "ctoTrades", "cryptoTrades", "ctoDivs"):
         rows = data.get(key, [])
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             return f'"{key}" is not a list of entries'
@@ -290,6 +290,468 @@ def parse_crypto_ticker(t):
     return cid, cur
 
 
+# Coût moyen au fil des mouvements — miroir de lotCost, lotFxOk, costRun et calcPos (static/app.js),
+# à modifier dans les deux fichiers : mêmes noms de valeurs, même ordre des opérations.
+def lot_cost(lot):
+    return (lot.get('qty') or 0) * (lot.get('price') or 0) + (lot.get('fees') or 0)
+
+def lot_fx_ok(lot):
+    # Un lot de coût nul n'a besoin d'aucun taux. Sinon test sur fxRateSource, JAMAIS sur fxRate.
+    return lot_cost(lot) == 0 or lot.get('fxRateSource') in ('ok', 'auto', 'manual')
+
+def cost_run(lots, sales):
+    """Parcours unique des lots et des ventes par date croissante : à date égale les lots d'abord,
+    les mouvements sans date en dernier. `balance` (solde glissant) n'est jamais remis à zéro ; `stock`
+    l'est sous QTY_EPS en même temps que son coût. Une brèche annule le coût du jour et de la suite."""
+    no_date = "\uffff"
+    moves = ([(l.get('date') or no_date, 0, l) for l in lots]
+             + [(t.get('sellDate') or no_date, 1, t) for t in sales])
+    moves.sort(key=lambda m: m[:2])
+    balance = solde_min = 0
+    breach_date = None
+    breach, fx_ok = False, True
+    stock = cost = cost_base = 0
+    avg = avg_base = None
+    by_date = {}
+    for day, is_sale, m in moves:
+        if not is_sale:
+            q, c = m.get('qty') or 0, lot_cost(m)
+            balance += q; stock += q; cost += c
+            if not lot_fx_ok(m):
+                fx_ok = False
+            if c != 0:
+                cost_base += c * (m.get('fxRate') or 0)
+            if stock > QTY_EPS:
+                avg, avg_base = cost / stock, cost_base / stock
+            continue
+        q = m.get('qSold') or 0
+        balance -= q
+        solde_min = min(solde_min, balance)
+        if balance < -QTY_EPS and not breach:
+            breach, breach_date = True, m.get('sellDate') or None
+        if m.get('sellDate'):
+            if breach or not fx_ok or avg_base is None:
+                by_date[day] = None
+            else:
+                by_date.setdefault(day, avg_base)
+        if breach:
+            continue
+        cost -= q * (avg or 0); cost_base -= q * (avg_base or 0); stock -= q
+        if stock < QTY_EPS:
+            stock = cost = cost_base = 0
+    has = any((l.get('qty') or 0) > 0 for l in lots)
+    known = has and not breach
+    return {'solde_min': solde_min, 'breach_date': breach_date, 'breach': breach,
+            'wac': avg if known else None,
+            'wac_base': avg_base if known and fx_ok else None,
+            'invested_remaining': cost_base if known and fx_ok else None,
+            'wac_base_at': lambda date: by_date.get(date) if date else None}
+
+def calc_pos(p, trades, display_cur, fx):
+    """Miroir de calcPos JS. Valeurs NON arrondies (arrondi à l'écriture CSV). invested_remaining et
+    wac_base sont déjà en devise de reporting ; valo est en devise native."""
+    purchases = p.get('purchases', [])
+    linked = [t for t in trades if t.get('posId') == p.get('id')]
+    run = cost_run(purchases, linked)
+    tq = sum((l.get('qty') or 0) for l in purchases)
+    remaining = tq - sum((t.get('qSold') or 0) for t in linked)
+    live = p.get('livePrice')
+    unavail = run['breach'] or remaining < -QTY_EPS
+    valo = None if unavail else (max(remaining, 0) * live if live else 0)
+    valo_base = (convert_fx(valo, p['currency'], display_cur, fx)
+                 if valo is not None and p.get('currency') else None)
+    invested = run['invested_remaining']
+    gp = valo_base - invested if valo_base is not None and invested is not None else None
+    evol = gp / invested if gp is not None and invested > 0 else None
+    return {**run, 'tq': tq, 'remaining': remaining, 'live': live,
+            'valo': valo, 'valo_base': valo_base, 'gp': gp, 'evol': evol}
+
+def dividend_amount(div):
+    """Miroir de divAmountOpt JS : montant en devise Options, None si le taux n'est pas valide."""
+    rate = div.get('fxRate')
+    if rate is None or div.get('fxRateSource') not in ('ok', 'auto', 'manual'):
+        return None
+    return (div.get('amount') or 0) * rate
+
+def dividend_rows(data, display_cur):
+    """Lignes de securities_dividends.csv. Identité lue sur la position, vide si elle n'existe plus."""
+    pos_by_id = {p.get('id'): p for p in data.get('cto', [])}
+    rows = []
+    for d in data.get('ctoDivs', []):
+        pos, amount = pos_by_id.get(d.get('posId'), {}), dividend_amount(d)
+        rows.append({
+            "id": d.get('id', ""), "pos_id": d.get('posId', ""),
+            "name": pos.get('name', ""), "ticker": pos.get('ticker', ""), "isin": pos.get('isin', ""),
+            "currency": d.get('currency') or "", "payment_date": d.get('date', ""), "amount": d.get('amount', ""),
+            "fx_rate": d.get('fxRate') if d.get('fxRate') is not None else "",
+            "fx_rate_source": d.get('fxRateSource') or "",
+            f"amount_{display_cur.upper()}": round(amount, 2) if amount is not None else "",
+        })
+    return rows
+
+def convert_fx(amount, from_cur, to_cur, fx):
+    """Miroir de convert (static/app.js) aux taux du jour `fx` = data['fxRates']."""
+    if amount is None or from_cur == to_cur: return amount
+    f, t = from_cur.lower(), to_cur.lower()
+    if t == 'eur':
+        if f == 'usd': return amount / fx['eurusd'] if fx.get('eurusd') else None
+        if f == 'chf': return amount / fx['eurchf'] if fx.get('eurchf') else None
+        if f == 'gbp': return amount / fx['eurgbp'] if fx.get('eurgbp') else None
+        if f == 'jpy': return amount / fx['eurjpy'] if fx.get('eurjpy') else None
+        if f == 'hkd': return amount / fx['eurhkd'] if fx.get('eurhkd') else None
+        if f == 'cny': return amount / fx['eurcny'] if fx.get('eurcny') else None
+    if t == 'usd':
+        if f == 'eur': return amount * fx['eurusd'] if fx.get('eurusd') else None
+        if f == 'chf': return amount / fx['usdchf'] if fx.get('usdchf') else None
+        if f == 'gbp': return amount / fx['eurgbp'] * fx['eurusd'] if (fx.get('eurgbp') and fx.get('eurusd')) else None
+        if f == 'jpy': return amount / fx['eurjpy'] * fx['eurusd'] if (fx.get('eurjpy') and fx.get('eurusd')) else None
+        if f == 'hkd': return amount / fx['eurhkd'] * fx['eurusd'] if (fx.get('eurhkd') and fx.get('eurusd')) else None
+        if f == 'cny': return amount / fx['eurcny'] * fx['eurusd'] if (fx.get('eurcny') and fx.get('eurusd')) else None
+    if t == 'chf':
+        if f == 'eur': return amount * fx['eurchf'] if fx.get('eurchf') else None
+        if f == 'usd': return amount * fx['usdchf'] if fx.get('usdchf') else None
+        if f == 'gbp': return amount / fx['eurgbp'] * fx['eurchf'] if (fx.get('eurgbp') and fx.get('eurchf')) else None
+        if f == 'jpy': return amount / fx['eurjpy'] * fx['eurchf'] if (fx.get('eurjpy') and fx.get('eurchf')) else None
+        if f == 'hkd': return amount / fx['eurhkd'] * fx['eurchf'] if (fx.get('eurhkd') and fx.get('eurchf')) else None
+        if f == 'cny': return amount / fx['eurcny'] * fx['eurchf'] if (fx.get('eurcny') and fx.get('eurchf')) else None
+    if t == 'gbp':
+        if f == 'eur': return amount * fx['eurgbp'] if fx.get('eurgbp') else None
+        if f == 'usd': return amount / fx['eurusd'] * fx['eurgbp'] if (fx.get('eurusd') and fx.get('eurgbp')) else None
+        if f == 'chf': return amount / fx['eurchf'] * fx['eurgbp'] if (fx.get('eurchf') and fx.get('eurgbp')) else None
+        if f == 'jpy': return amount / fx['eurjpy'] * fx['eurgbp'] if (fx.get('eurjpy') and fx.get('eurgbp')) else None
+        if f == 'hkd': return amount / fx['eurhkd'] * fx['eurgbp'] if (fx.get('eurhkd') and fx.get('eurgbp')) else None
+        if f == 'cny': return amount / fx['eurcny'] * fx['eurgbp'] if (fx.get('eurcny') and fx.get('eurgbp')) else None
+    if t == 'jpy':
+        if f == 'eur': return amount * fx['eurjpy'] if fx.get('eurjpy') else None
+        if f == 'usd': return amount / fx['eurusd'] * fx['eurjpy'] if (fx.get('eurusd') and fx.get('eurjpy')) else None
+        if f == 'chf': return amount / fx['eurchf'] * fx['eurjpy'] if (fx.get('eurchf') and fx.get('eurjpy')) else None
+        if f == 'gbp': return amount / fx['eurgbp'] * fx['eurjpy'] if (fx.get('eurgbp') and fx.get('eurjpy')) else None
+        if f == 'hkd': return amount / fx['eurhkd'] * fx['eurjpy'] if (fx.get('eurhkd') and fx.get('eurjpy')) else None
+        if f == 'cny': return amount / fx['eurcny'] * fx['eurjpy'] if (fx.get('eurcny') and fx.get('eurjpy')) else None
+    if t == 'hkd':
+        if f == 'eur': return amount * fx['eurhkd'] if fx.get('eurhkd') else None
+        if f == 'usd': return amount / fx['eurusd'] * fx['eurhkd'] if (fx.get('eurusd') and fx.get('eurhkd')) else None
+        if f == 'chf': return amount / fx['eurchf'] * fx['eurhkd'] if (fx.get('eurchf') and fx.get('eurhkd')) else None
+        if f == 'gbp': return amount / fx['eurgbp'] * fx['eurhkd'] if (fx.get('eurgbp') and fx.get('eurhkd')) else None
+        if f == 'jpy': return amount / fx['eurjpy'] * fx['eurhkd'] if (fx.get('eurjpy') and fx.get('eurhkd')) else None
+        if f == 'cny': return amount / fx['eurcny'] * fx['eurhkd'] if (fx.get('eurcny') and fx.get('eurhkd')) else None
+    if t == 'cny':
+        if f == 'eur': return amount * fx['eurcny'] if fx.get('eurcny') else None
+        if f == 'usd': return amount / fx['eurusd'] * fx['eurcny'] if (fx.get('eurusd') and fx.get('eurcny')) else None
+        if f == 'chf': return amount / fx['eurchf'] * fx['eurcny'] if (fx.get('eurchf') and fx.get('eurcny')) else None
+        if f == 'gbp': return amount / fx['eurgbp'] * fx['eurcny'] if (fx.get('eurgbp') and fx.get('eurcny')) else None
+        if f == 'jpy': return amount / fx['eurjpy'] * fx['eurcny'] if (fx.get('eurjpy') and fx.get('eurcny')) else None
+        if f == 'hkd': return amount / fx['eurhkd'] * fx['eurcny'] if (fx.get('eurhkd') and fx.get('eurcny')) else None
+    return None
+
+def export_files(data):
+    """Contenu de l'export : nom de fichier CSV → bytes. Sans HTTP ni ZIP (handle_export)."""
+    fx          = data.get('fxRates', {})
+    display_cur = data.get('settings', {}).get('currency', 'eur')
+
+    # ── Helpers ───────────────────────────────────────────────────────────
+
+    def make_csv(headers, rows):
+        """Sérialise headers + rows en bytes UTF-8 (séparateur virgule)."""
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=headers,
+                                extrasaction="ignore", restval="",
+                                lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+        return buf.getvalue().encode("utf-8")
+
+    def build_live_rows(positions, id_fields, headers, trades):
+        """
+        Génère les lignes position / achat / séparateur pour un onglet live.
+        id_fields : colonnes identitaires répétées sur les lignes 'achat'.
+        trades : cessions du même onglet (posId) pour dériver remaining/wacBase.
+        """
+        # totI pour weight_pct : Σ invested_remaining des positions valorisées
+        # (livePrice ET wacBase disponibles = invested_remaining non None), déjà en
+        # devise de reporting — PAS de convert_fx (piège §4.10 / cf. priced JS).
+        # [v3.4] totV pour valuation_weight_pct : cumulé dans la MÊME boucle et sous le
+        # MÊME filtre que totI (miroir du `priced` JS) — jamais une seconde forme de filtre.
+        # Une ligne qui passe le filtre avec valo_base None n'entre pas dans totV.
+        totI = 0.0
+        totV = 0.0
+        for pos in positions:
+            c = calc_pos(pos, trades, display_cur, fx)
+            if pos.get('livePrice') and c['invested_remaining'] is not None:
+                totI += c['invested_remaining']
+                if c['valo_base'] is not None:
+                    totV += c['valo_base']
+
+        E = ""  # cellule vide
+        empty_row = {h: E for h in headers}
+        rows = []
+        for pos in positions:
+            calc  = calc_pos(pos, trades, display_cur, fx)
+            ident = {k: pos.get(k, E) for k in id_fields}
+            if 'classe' in ident:
+                ident['class'] = ident.pop('classe')
+
+            inv_rem   = calc['invested_remaining']
+            valo_base = calc['valo_base']
+            # Appartenance au périmètre (miroir du `priced` JS), évaluée une seule fois
+            # pour les deux poids — garde des dénominateurs : > 0, jamais le test de véracité.
+            in_scope = bool(pos.get('livePrice')) and inv_rem is not None
+            # weight_pct : part de la ligne dans l'investi (écran : « % Inv. »)
+            if in_scope and totI > 0:
+                rep = round(inv_rem / totI * 100, 1)
+            else:
+                rep = E
+            # [v3.4] valuation_weight_pct : part de la ligne dans la valorisation (écran :
+            # « % Val. ») — numérateur = exactement ce que totV a cumulé.
+            if in_scope and valo_base is not None and totV > 0:
+                rep_v = round(valo_base / totV * 100, 1)
+            else:
+                rep_v = E
+
+            # Ligne "position"
+            rows.append({
+                **ident,
+                "row_type":               "position",
+                "qty_total":              calc['tq'],
+                "qty_remaining":          calc['remaining'],
+                "wac":                    round(calc['wac'], 2) if calc['wac'] is not None else E,
+                "wac_base":               round(calc['wac_base'], 4) if calc['wac_base'] is not None else E,
+                "wac_base_currency":      display_cur if calc['wac_base'] is not None else E,
+                "invested_remaining":     round(inv_rem, 2) if inv_rem is not None else E,
+                "live_price":             round(calc['live'], 2) if calc['live'] is not None else E,
+                "valuation":              round(valo_base, 2) if valo_base is not None else E,
+                "change_pct":             round(calc['evol'] * 100, 1) if calc['evol'] is not None else E,
+                "pnl":                    round(calc['gp'], 2) if calc['gp'] is not None else E,
+                "weight_pct":             rep,
+                "valuation_weight_pct":   rep_v,
+                "price_source":           pos.get('priceSource', E),
+                "price_date":             pos.get('priceDate',   E),
+                "purchase_date":          E, "purchase_qty":            E,
+                "purchase_price":         E, "purchase_fees":           E,
+                "purchase_fx_rate":       E, "purchase_fx_rate_source": E,
+                "purchase_total_invested": E, "purchase_lot_avg_cost":        E,
+                "purchase_type":          E,
+                "qty_staking":            sum((pu.get('qty') or 0) for pu in pos.get('purchases') or []
+                                              if pu.get('kind') == 'staking'),
+            })
+
+            # Lignes "achat" (une par entrée purchases)
+            for pu in pos.get('purchases') or []:
+                qty   = pu.get('qty')   or 0
+                price = pu.get('price') or 0
+                fees  = pu.get('fees')  or 0
+                pu_ti  = round(qty * price + fees, 2)
+                lot_avg_cost = round(pu_ti / qty, 2) if qty else E
+                rows.append({
+                    **ident,
+                    "row_type":               "purchase",
+                    "qty_total":              E, "qty_remaining":   E,
+                    "wac":                    E, "wac_base":        E,
+                    "wac_base_currency":      E, "invested_remaining": E,
+                    "live_price":             E, "valuation":       E,
+                    "change_pct":             E, "pnl":             E,
+                    "weight_pct":             E, "valuation_weight_pct": E,
+                    "price_source":           E, "price_date":       E,
+                    "purchase_date":          pu.get('date',  E),
+                    "purchase_qty":           pu.get('qty',   E),
+                    "purchase_price":         pu.get('price', E),
+                    "purchase_fees":          pu.get('fees',  E),
+                    "purchase_fx_rate":       pu.get('fxRate') if pu.get('fxRate') is not None else E,
+                    "purchase_fx_rate_source": pu.get('fxRateSource') if pu.get('fxRateSource') is not None else E,
+                    "purchase_total_invested": pu_ti,
+                    "purchase_lot_avg_cost":       lot_avg_cost,
+                    "purchase_type":          "staking" if pu.get('kind') == 'staking' else "buy",
+                    "qty_staking":            E,
+                })
+
+            # Ligne séparatrice (toutes cellules vides)
+            rows.append(dict(empty_row))
+
+        return rows
+
+    # ── 1. CTO live ───────────────────────────────────────────────────────
+    HEADERS_CTO_LIVE = [
+        "row_type", "id", "name", "isin", "ticker", "broker", "class", "currency",
+        "qty_total", "qty_remaining", "wac", "wac_base", "wac_base_currency",
+        "invested_remaining", "live_price", "valuation", "change_pct", "pnl",
+        "weight_pct", "valuation_weight_pct", "price_source", "price_date",
+        "purchase_date", "purchase_qty", "purchase_price", "purchase_fees",
+        "purchase_fx_rate", "purchase_fx_rate_source",
+        "purchase_total_invested", "purchase_lot_avg_cost",
+    ]
+    CTO_ID = ["id", "name", "ticker", "isin", "broker", "classe", "currency"]
+    cto_live_rows = build_live_rows(data.get('cto', []), CTO_ID, HEADERS_CTO_LIVE, data.get('ctoTrades', []))
+
+    # ── 2. Crypto live ────────────────────────────────────────────────────
+    HEADERS_CRYPTO_LIVE = [
+        "row_type", "id", "name", "ticker", "currency",
+        "qty_total", "qty_remaining", "wac", "wac_base", "wac_base_currency",
+        "invested_remaining", "live_price", "valuation", "change_pct", "pnl",
+        "weight_pct", "valuation_weight_pct", "price_source", "price_date",
+        "purchase_date", "purchase_qty", "purchase_price", "purchase_fees",
+        "purchase_fx_rate", "purchase_fx_rate_source",
+        "purchase_total_invested", "purchase_lot_avg_cost",
+        "purchase_type", "qty_staking",   # crypto seulement (ignorées par make_csv côté CTO)
+    ]
+    CRYPTO_ID = ["id", "name", "ticker", "currency"]
+    crypto_live_rows = build_live_rows(data.get('crypto', []), CRYPTO_ID, HEADERS_CRYPTO_LIVE, data.get('cryptoTrades', []))
+
+    # ── 3 & 4. Sorties CTO + Crypto (qBought exclu ; isin absent de crypto) ──
+    CCY = display_cur.upper()
+    SORTIES_OPT_HEADERS = [f"total_buy_{CCY}", f"total_sell_{CCY}", f"pnl_{CCY}", "pnl_pct"]
+
+    def calc_sortie_opts(t, pos):
+        """[v3.0] Coût de base DATÉ calculé à l'export : wb = pos.wac_base_at(sellDate),
+        déjà en devise de reporting (plus de wacBaseAtSale figé ni de convert). pos est le
+        résultat calc_pos de la position d'origine, ou None si orpheline (posId sans position).
+        tb = qSold × wb ; None si wb indisponible (orpheline, aucun lot ≤ sellDate, vente au-delà du stock, lot non
+        résolu, sellDate absente). Totaux Options disponibles seulement si fxRateSell résolu
+        ET wb non None (double condition, miroir de calcTradeOptions JS — pas seulement fxRateSell)."""
+        q_sold, price_sell = t.get('qSold') or 0, t.get('priceSell') or 0
+        fees_sell = t.get('feesSell') or 0
+        wb = pos['wac_base_at'](t.get('sellDate')) if pos else None
+        ts = q_sold * price_sell - fees_sell if (q_sold > 0 and price_sell > 0) else 0
+        tb = q_sold * wb if wb is not None else None
+        fx_sell = t.get('fxRateSell')
+        resolved = fx_sell is not None and t.get('fxRateSellSource') != 'ko'
+        if resolved and tb is not None:
+            total_buy  = round(tb, 2)
+            total_sell = round(ts * fx_sell, 2)
+            pnl        = round(total_sell - total_buy, 2)
+            pct        = round(pnl / total_buy * 100, 1) if total_buy > 0 else ""
+        else:
+            total_buy = total_sell = pnl = pct = ""
+        return {f"total_buy_{CCY}": total_buy, f"total_sell_{CCY}": total_sell,
+                f"pnl_{CCY}": pnl, "pnl_pct": pct}
+
+    HEADERS_CTO_SORTIES = [
+        "id", "name", "ticker", "isin", "currency", "pos_id",
+        "avg_cost_at_sale",
+        "sellDate", "qSold", "priceSell", "feesSell", "fxRateSell", "fxRateSellSource",
+    ] + SORTIES_OPT_HEADERS
+    HEADERS_CRYPTO_SORTIES = [
+        "id", "name", "currency", "pos_id",
+        "avg_cost_at_sale",
+        "sellDate", "qSold", "priceSell", "feesSell", "fxRateSell", "fxRateSellSource",
+    ] + SORTIES_OPT_HEADERS
+
+    def sortie_row(t, pos, ident=None):
+        """[v3.0] Ligne cession. pos = résultat calc_pos de la position d'origine (ou None si
+        orpheline). pos_id vide si orpheline ; avg_cost_at_sale = wac_base_at(sellDate) CALCULÉ
+        à l'export (devise de reporting), vide si indisponible (orpheline, aucun lot ≤ sellDate, stock négatif,
+        lot non résolu, sellDate absente). Ne lit JAMAIS wacBaseAtSale/wacBaseCurrency (supprimés)."""
+        wb = pos['wac_base_at'](t.get('sellDate')) if pos else None
+        r = {
+            "id":        t.get("id", ""),
+            # Identité dérivée, miroir de renderES : la position vivante (ident) fait foi,
+            # la copie figée sur la cession n'est qu'un fallback (position supprimée).
+            "name":      (ident or {}).get("name")   or t.get("name", ""),
+            "ticker":    (ident or {}).get("ticker") or t.get("ticker", ""),
+            "isin":      (ident or {}).get("isin")   or t.get("isin", ""),
+            "currency":  t.get("currency", ""),
+            "pos_id":    t.get("posId") if t.get("posId") is not None else "",
+            "avg_cost_at_sale":  round(wb, 4) if wb is not None else "",
+            "sellDate":  t.get("sellDate", ""),
+            "qSold":     t.get("qSold", ""),
+            "priceSell": t.get("priceSell", ""),
+            "feesSell":  t.get("feesSell", ""),
+            "fxRateSell":       t.get("fxRateSell") if t.get("fxRateSell") is not None else "",
+            "fxRateSellSource": t.get("fxRateSellSource") or "",
+        }
+        r.update(calc_sortie_opts(t, pos))
+        return r
+
+    # [v3.0] Lookup id → calc_pos(position) par scope, construit avant la boucle : fournit
+    # l'accesseur daté wac_base_at à sortie_row. .get(posId) → None si orpheline (posId sans position).
+    cto_pos_by_id    = {p.get('id'): calc_pos(p, data.get('ctoTrades', []), display_cur, fx)    for p in data.get('cto', [])}
+    crypto_pos_by_id = {p.get('id'): calc_pos(p, data.get('cryptoTrades', []), display_cur, fx) for p in data.get('crypto', [])}
+    # Lookups d'IDENTITÉ (positions brutes) — distincts des lookups de CALCUL ci-dessus,
+    # qui contiennent le résultat de calc_pos et non les champs name/isin/ticker.
+    cto_ident_by_id    = {p.get('id'): p for p in data.get('cto', [])}
+    crypto_ident_by_id = {p.get('id'): p for p in data.get('crypto', [])}
+    cto_sorties_rows    = [sortie_row(t, cto_pos_by_id.get(t.get('posId')),    cto_ident_by_id.get(t.get('posId')))    for t in data.get('ctoTrades', [])]
+    crypto_sorties_rows = [sortie_row(t, crypto_pos_by_id.get(t.get('posId')), crypto_ident_by_id.get(t.get('posId'))) for t in data.get('cryptoTrades', [])]
+
+    # ── 5. Historique ─────────────────────────────────────────────────────
+    # currency injectée depuis settings ; classes aplati en class_<clé> (union triée)
+    historique = data.get('historique', [])
+    all_class_keys = sorted({k for h in historique for k in (h.get('classes') or {})})
+    HEADERS_HISTO  = ["year", "currency", "fxRate", "fxRateSource", "securities", "crypto", "total"] + [f"class_{k}" for k in all_class_keys]
+    histo_rows = []
+    for h in historique:
+        row = {
+            "year":         h.get('year',         ""),
+            "currency":     h.get('currency', display_cur),
+            "fxRate":       h.get('fxRate',       ""),
+            "fxRateSource": h.get('fxRateSource', ""),
+            "securities":   h.get('securities',   ""),
+            "crypto":       h.get('crypto',       ""),
+            "total":        h.get('total',        ""),
+        }
+        classes = h.get('classes') or {}
+        for k in all_class_keys:
+            row[f"class_{k}"] = classes.get(k, "")
+        histo_rows.append(row)
+
+    # ── 6. Summary (KPIs consolidés, devise Options) ─────────────────────────
+    def consolidated_totals(positions, trades):
+        """KPIs consolidés v2.0 (§4.10 Securities) : positions valorisées
+        (livePrice ET wacBase → invested_remaining non None). invested_remaining
+        déjà en devise de reporting (PAS de convert_fx) ; valo reste NATIVE (convert_fx)."""
+        inv = val = 0.0
+        for pos in positions:
+            c = calc_pos(pos, trades, display_cur, fx)
+            if not (pos.get('livePrice') and c['invested_remaining'] is not None):
+                continue
+            inv += c['invested_remaining']
+            vv = convert_fx(c['valo'], pos.get('currency', ''), display_cur, fx)
+            if vv is not None:
+                val += vv
+        return round(inv, 2), round(val, 2)
+
+    def realized_pnl(trades, pos_by_id):
+        """Σ pnl_<CCY> (= gpOpt) des cessions complètes — même condition que calc_sortie_opts
+        (fxRateSell résolu ET avg_cost_at_sale daté disponible). pos_by_id : lookup id → calc_pos
+        du scope, pour résoudre la position (ou None si orpheline) et son coût de base daté."""
+        total = 0.0
+        for t in trades:
+            v = calc_sortie_opts(t, pos_by_id.get(t.get('posId')))[f"pnl_{CCY}"]
+            if v != "":
+                total += v
+        return round(total, 2)
+
+    sec_inv, sec_val = consolidated_totals(data.get('cto', []),    data.get('ctoTrades', []))
+    cry_inv, cry_val = consolidated_totals(data.get('crypto', []), data.get('cryptoTrades', []))
+
+    # Miroir de calcDivKpis (KPI Dividends) : somme des montants convertibles, orphelins compris.
+    dividends = sum(a for a in map(dividend_amount, data.get('ctoDivs', [])) if a is not None)
+
+    HEADERS_SUMMARY = ["metric", "value", "currency"]
+    summary_rows = [
+        {"metric": "total_valuation",        "value": round(sec_val + cry_val, 2),               "currency": CCY},
+        {"metric": "securities_invested",     "value": sec_inv,                                    "currency": CCY},
+        {"metric": "securities_valuation",    "value": sec_val,                                    "currency": CCY},
+        {"metric": "securities_pnl",          "value": round(sec_val - sec_inv, 2),               "currency": CCY},
+        {"metric": "securities_realized_pnl", "value": realized_pnl(data.get('ctoTrades', []), cto_pos_by_id),   "currency": CCY},
+        {"metric": "cryptos_invested",        "value": cry_inv,                                    "currency": CCY},
+        {"metric": "cryptos_valuation",       "value": cry_val,                                    "currency": CCY},
+        {"metric": "cryptos_pnl",             "value": round(cry_val - cry_inv, 2),               "currency": CCY},
+        {"metric": "cryptos_realized_pnl",    "value": realized_pnl(data.get('cryptoTrades', []), crypto_pos_by_id),"currency": CCY},
+        {"metric": "securities_dividends",    "value": round(float(dividends), 2),                 "currency": CCY},
+    ]
+    HEADERS_DIVIDENDS = ["id", "pos_id", "name", "ticker", "isin", "currency", "payment_date",
+                         "amount", "fx_rate", "fx_rate_source", f"amount_{CCY}"]
+
+    return {
+        "securities_live.csv":      make_csv(HEADERS_CTO_LIVE,       cto_live_rows),
+        "cryptos_live.csv":         make_csv(HEADERS_CRYPTO_LIVE,    crypto_live_rows),
+        "securities_sales.csv":     make_csv(HEADERS_CTO_SORTIES,    cto_sorties_rows),
+        "cryptos_sales.csv":        make_csv(HEADERS_CRYPTO_SORTIES, crypto_sorties_rows),
+        "history.csv":              make_csv(HEADERS_HISTO,          histo_rows),
+        "summary.csv":              make_csv(HEADERS_SUMMARY,        summary_rows),
+        "securities_dividends.csv": make_csv(HEADERS_DIVIDENDS,      dividend_rows(data, display_cur)),
+    }
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
@@ -375,6 +837,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/api/syncfx/crypto":       self.handle_syncfx("crypto")
             elif self.path == "/api/syncfx/cto-purchases":    self.handle_syncfx_lots("cto")
             elif self.path == "/api/syncfx/crypto-purchases": self.handle_syncfx_lots("crypto")
+            elif self.path == "/api/syncfx/cto-divs":     self.handle_syncfx_divs()
             elif self.path == "/api/syncfx/historique":   self.handle_syncfx_historique()
             elif self.path == "/api/quit":          self.handle_quit()
             elif self.path == "/api/export":        self.handle_export()
@@ -515,7 +978,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_syncfx_lots(self, scope):
         """Sync des taux FX historiques (Frankfurter) pour les lots d'achat cto[] ou crypto[].
         Même logique que handle_syncfx mais itère purchases[] au lieu des cessions :
-        native = position.currency, date = lot.date. Retraite tous les lots datés.
+        native = position.currency, date = lot.date. Retraite tous les lots datés, sauf ceux de
+        coût nul (staking, titre gratuit), qui n'ont besoin d'aucun taux : ni succès ni échec.
 
         [v4.0] NE FILTRE JAMAIS sur `archived` — TOUTES les positions, archivées comprises.
         L'exclusion décidée pour handle_sync (prix) est sans risque, la valorisation d'une position
@@ -537,8 +1001,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             native = pos.get("currency")
             for i, lot in enumerate(pos.get("purchases", [])):
                 date = lot.get("date")
-                if not date:
-                    continue  # lot sans date : ignoré silencieusement (ni succès ni échec)
+                if not date or lot_cost(lot) == 0:
+                    continue  # lot sans date ou de coût nul : ignoré silencieusement (ni succès ni échec)
                 if not native:
                     fx_fail.append({"id": pos_id, "lot": i, "error": "devise non définie"})
                     continue
@@ -553,6 +1017,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:
                     fx_fail.append({"id": pos_id, "lot": i, "error": r["error"]})
                     print(f"  syncfx {scope}-purchases [{pos_id}/{i}] ✗: {r['error']}")
+
+        save_data(data)
+        self.send_json({"fx_ok": fx_ok, "fx_fail": fx_fail, "data": data})
+
+    def handle_syncfx_divs(self):
+        """Sync des taux FX historiques (Frankfurter) des dividendes, à leur date de paiement. Même
+        contrat que handle_syncfx. NE FILTRE JAMAIS sur `archived`, comme handle_syncfx_lots : après un
+        changement de devise, un dividende d'une position archivée sortirait du total définitivement.
+        En cas d'échec, le taux et sa source sont conservés."""
+        data = load_data()
+        options_cur = data.get("settings", {}).get("currency", "eur")
+        fx_ok   = []
+        fx_fail = []
+
+        for div in data.get("ctoDivs", []):
+            div_id = div.get("id", "?")
+            native = div.get("currency")
+            date = div.get("date")
+            if not date:
+                continue
+            if not native:
+                fx_fail.append({"id": div_id, "error": "devise non définie"})
+                continue
+            r = fetch_fx_rate_at(native, options_cur, date)
+            if r["ok"]:
+                div["fxRate"]       = r["rate"]
+                div["fxRateSource"] = r["source"]
+                fx_ok.append({"id": div_id, "rate": r["rate"], "source": r["source"]})
+                print(f"  syncfx dividends [{div_id}]: "
+                      f"{native}→{options_cur} @ {date} = {r['rate']} ({r['source']})")
+            else:
+                fx_fail.append({"id": div_id, "error": r["error"]})
+                print(f"  syncfx dividends [{div_id}] ✗: {r['error']}")
 
         save_data(data)
         self.send_json({"fx_ok": fx_ok, "fx_fail": fx_fail, "data": data})
@@ -613,415 +1110,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json({"fx_ok": fx_ok, "fx_fail": fx_fail, "data": data})
 
     def handle_export(self):
-        data = load_data()
-        today = datetime.now().strftime("%Y%m%d")
-        zip_name = f"export_{today}.zip"
-
-        # ── Helpers ───────────────────────────────────────────────────────────
-
-        def make_csv(headers, rows):
-            """Sérialise headers + rows en bytes UTF-8 (séparateur virgule)."""
-            buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=headers,
-                                    extrasaction="ignore", restval="",
-                                    lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(rows)
-            return buf.getvalue().encode("utf-8")
-
-        def calc_pos(p, trades):
-            """Miroir Python de calcPos JS (spec Securities/Cryptos v3.0 §4.5).
-            Duplication sensible : les deux implémentations doivent produire les mêmes
-            tq/wac/wac_base/remaining ET le même wac_base_at(date) daté sur les mêmes
-            données (spec §9). Valeurs NON arrondies (arrondi à l'écriture CSV)."""
-            purchases = p.get('purchases', [])
-            tq = sum((pu.get('qty') or 0) for pu in purchases)
-            ti = sum((pu.get('qty') or 0) * (pu.get('price') or 0)
-                     + (pu.get('fees') or 0) for pu in purchases)
-            # tout-ou-rien : test sur fxRateSource, JAMAIS sur fxRate != null.
-            # all([]) == True → tiBase = 0 si aucun lot (mais wacBase reste None car tq=0).
-            all_fx = all((pu.get('fxRateSource') in ('ok', 'auto', 'manual')) for pu in purchases)
-            ti_base = (sum(((pu.get('qty') or 0) * (pu.get('price') or 0) + (pu.get('fees') or 0))
-                           * (pu.get('fxRate') or 0) for pu in purchases)
-                       if all_fx else None)
-            wac = ti / tq if tq else 0
-            wac_base = ti_base / tq if (tq and ti_base is not None) else None
-
-            # [v3.0] Accesseur DATÉ — miroir EXACT de wacBaseAt JS (Securities/Cryptos v3.0 §4.5).
-            # Coût moyen pondéré des seuls lots date ≤ date, en devise de reporting. Tout-ou-rien
-            # DATE-RESTREINT sur fxRateSource ∈ {'ok','auto','manual'} (jamais fxRate is not None) :
-            # un lot postérieur non résolu ne bloque jamais wac_base_at(date). Fermé sur `purchases`.
-            def wac_base_at(date):
-                if not date:
-                    return None
-                tq_up = 0
-                ti_base_up = 0.0
-                all_resolved = True
-                for pu in purchases:
-                    d = pu.get('date')
-                    if not d or d > date:
-                        continue
-                    tq_up += (pu.get('qty') or 0)
-                    if pu.get('fxRateSource') not in ('ok', 'auto', 'manual'):
-                        all_resolved = False
-                    ti_base_up += ((pu.get('qty') or 0) * (pu.get('price') or 0)
-                                   + (pu.get('fees') or 0)) * (pu.get('fxRate') or 0)
-                if tq_up <= 0 or not all_resolved:
-                    return None
-                return ti_base_up / tq_up
-
-            sold_qty = sum((t.get('qSold') or 0) for t in trades if t.get('posId') == p.get('id'))
-            remaining = tq - sold_qty
-            # Tolérance QTY_EPS, miroir de calcPos JS : un résidu flottant n'est pas un solde négatif.
-            neg = remaining < -QTY_EPS
-            held = max(remaining, 0)   # jamais un montant calculé sur un résidu négatif
-            invested_remaining = held * wac_base if (wac_base is not None and not neg) else None
-            live = p.get('livePrice')
-            valo = None if neg else (held * live if live else 0)          # devise NATIVE
-            valo_base = (convert_fx(valo, p.get('currency', ''), display_cur, fx)
-                         if (valo is not None and p.get('currency')) else None)  # devise de reporting
-            gp = (valo_base - invested_remaining) if (valo_base is not None and invested_remaining is not None) else None
-            evol = (gp / invested_remaining) if (gp is not None and invested_remaining and invested_remaining > 0) else None
-            return {'tq': tq, 'ti': ti, 'wac': wac, 'wac_base': wac_base,
-                    'wac_base_at': wac_base_at,
-                    'remaining': remaining, 'invested_remaining': invested_remaining,
-                    'live': live, 'valo': valo, 'valo_base': valo_base, 'gp': gp, 'evol': evol}
-
-        def convert_fx(amount, from_cur, to_cur, fx):
-            if amount is None or from_cur == to_cur: return amount
-            f, t = from_cur.lower(), to_cur.lower()
-            if t == 'eur':
-                if f == 'usd': return amount / fx['eurusd'] if fx.get('eurusd') else None
-                if f == 'chf': return amount / fx['eurchf'] if fx.get('eurchf') else None
-                if f == 'gbp': return amount / fx['eurgbp'] if fx.get('eurgbp') else None
-                if f == 'jpy': return amount / fx['eurjpy'] if fx.get('eurjpy') else None
-                if f == 'hkd': return amount / fx['eurhkd'] if fx.get('eurhkd') else None
-                if f == 'cny': return amount / fx['eurcny'] if fx.get('eurcny') else None
-            if t == 'usd':
-                if f == 'eur': return amount * fx['eurusd'] if fx.get('eurusd') else None
-                if f == 'chf': return amount / fx['usdchf'] if fx.get('usdchf') else None
-                if f == 'gbp': return amount / fx['eurgbp'] * fx['eurusd'] if (fx.get('eurgbp') and fx.get('eurusd')) else None
-                if f == 'jpy': return amount / fx['eurjpy'] * fx['eurusd'] if (fx.get('eurjpy') and fx.get('eurusd')) else None
-                if f == 'hkd': return amount / fx['eurhkd'] * fx['eurusd'] if (fx.get('eurhkd') and fx.get('eurusd')) else None
-                if f == 'cny': return amount / fx['eurcny'] * fx['eurusd'] if (fx.get('eurcny') and fx.get('eurusd')) else None
-            if t == 'chf':
-                if f == 'eur': return amount * fx['eurchf'] if fx.get('eurchf') else None
-                if f == 'usd': return amount * fx['usdchf'] if fx.get('usdchf') else None
-                if f == 'gbp': return amount / fx['eurgbp'] * fx['eurchf'] if (fx.get('eurgbp') and fx.get('eurchf')) else None
-                if f == 'jpy': return amount / fx['eurjpy'] * fx['eurchf'] if (fx.get('eurjpy') and fx.get('eurchf')) else None
-                if f == 'hkd': return amount / fx['eurhkd'] * fx['eurchf'] if (fx.get('eurhkd') and fx.get('eurchf')) else None
-                if f == 'cny': return amount / fx['eurcny'] * fx['eurchf'] if (fx.get('eurcny') and fx.get('eurchf')) else None
-            if t == 'gbp':
-                if f == 'eur': return amount * fx['eurgbp'] if fx.get('eurgbp') else None
-                if f == 'usd': return amount / fx['eurusd'] * fx['eurgbp'] if (fx.get('eurusd') and fx.get('eurgbp')) else None
-                if f == 'chf': return amount / fx['eurchf'] * fx['eurgbp'] if (fx.get('eurchf') and fx.get('eurgbp')) else None
-                if f == 'jpy': return amount / fx['eurjpy'] * fx['eurgbp'] if (fx.get('eurjpy') and fx.get('eurgbp')) else None
-                if f == 'hkd': return amount / fx['eurhkd'] * fx['eurgbp'] if (fx.get('eurhkd') and fx.get('eurgbp')) else None
-                if f == 'cny': return amount / fx['eurcny'] * fx['eurgbp'] if (fx.get('eurcny') and fx.get('eurgbp')) else None
-            if t == 'jpy':
-                if f == 'eur': return amount * fx['eurjpy'] if fx.get('eurjpy') else None
-                if f == 'usd': return amount / fx['eurusd'] * fx['eurjpy'] if (fx.get('eurusd') and fx.get('eurjpy')) else None
-                if f == 'chf': return amount / fx['eurchf'] * fx['eurjpy'] if (fx.get('eurchf') and fx.get('eurjpy')) else None
-                if f == 'gbp': return amount / fx['eurgbp'] * fx['eurjpy'] if (fx.get('eurgbp') and fx.get('eurjpy')) else None
-                if f == 'hkd': return amount / fx['eurhkd'] * fx['eurjpy'] if (fx.get('eurhkd') and fx.get('eurjpy')) else None
-                if f == 'cny': return amount / fx['eurcny'] * fx['eurjpy'] if (fx.get('eurcny') and fx.get('eurjpy')) else None
-            if t == 'hkd':
-                if f == 'eur': return amount * fx['eurhkd'] if fx.get('eurhkd') else None
-                if f == 'usd': return amount / fx['eurusd'] * fx['eurhkd'] if (fx.get('eurusd') and fx.get('eurhkd')) else None
-                if f == 'chf': return amount / fx['eurchf'] * fx['eurhkd'] if (fx.get('eurchf') and fx.get('eurhkd')) else None
-                if f == 'gbp': return amount / fx['eurgbp'] * fx['eurhkd'] if (fx.get('eurgbp') and fx.get('eurhkd')) else None
-                if f == 'jpy': return amount / fx['eurjpy'] * fx['eurhkd'] if (fx.get('eurjpy') and fx.get('eurhkd')) else None
-                if f == 'cny': return amount / fx['eurcny'] * fx['eurhkd'] if (fx.get('eurcny') and fx.get('eurhkd')) else None
-            if t == 'cny':
-                if f == 'eur': return amount * fx['eurcny'] if fx.get('eurcny') else None
-                if f == 'usd': return amount / fx['eurusd'] * fx['eurcny'] if (fx.get('eurusd') and fx.get('eurcny')) else None
-                if f == 'chf': return amount / fx['eurchf'] * fx['eurcny'] if (fx.get('eurchf') and fx.get('eurcny')) else None
-                if f == 'gbp': return amount / fx['eurgbp'] * fx['eurcny'] if (fx.get('eurgbp') and fx.get('eurcny')) else None
-                if f == 'jpy': return amount / fx['eurjpy'] * fx['eurcny'] if (fx.get('eurjpy') and fx.get('eurcny')) else None
-                if f == 'hkd': return amount / fx['eurhkd'] * fx['eurcny'] if (fx.get('eurhkd') and fx.get('eurcny')) else None
-            return None
-
-        def build_live_rows(positions, id_fields, headers, trades):
-            """
-            Génère les lignes position / achat / séparateur pour un onglet live.
-            id_fields : colonnes identitaires répétées sur les lignes 'achat'.
-            trades : cessions du même onglet (posId) pour dériver remaining/wacBase.
-            """
-            # totI pour weight_pct : Σ invested_remaining des positions valorisées
-            # (livePrice ET wacBase disponibles = invested_remaining non None), déjà en
-            # devise de reporting — PAS de convert_fx (piège §4.10 / cf. priced JS).
-            # [v3.4] totV pour valuation_weight_pct : cumulé dans la MÊME boucle et sous le
-            # MÊME filtre que totI (miroir du `priced` JS) — jamais une seconde forme de filtre.
-            # Une ligne qui passe le filtre avec valo_base None n'entre pas dans totV.
-            totI = 0.0
-            totV = 0.0
-            for pos in positions:
-                c = calc_pos(pos, trades)
-                if pos.get('livePrice') and c['invested_remaining'] is not None:
-                    totI += c['invested_remaining']
-                    if c['valo_base'] is not None:
-                        totV += c['valo_base']
-
-            E = ""  # cellule vide
-            empty_row = {h: E for h in headers}
-            rows = []
-            for pos in positions:
-                calc  = calc_pos(pos, trades)
-                ident = {k: pos.get(k, E) for k in id_fields}
-                if 'classe' in ident:
-                    ident['class'] = ident.pop('classe')
-
-                inv_rem   = calc['invested_remaining']
-                valo_base = calc['valo_base']
-                # Appartenance au périmètre (miroir du `priced` JS), évaluée une seule fois
-                # pour les deux poids — garde des dénominateurs : > 0, jamais le test de véracité.
-                in_scope = bool(pos.get('livePrice')) and inv_rem is not None
-                # weight_pct : part de la ligne dans l'investi (écran : « % Inv. »)
-                if in_scope and totI > 0:
-                    rep = round(inv_rem / totI * 100, 1)
-                else:
-                    rep = E
-                # [v3.4] valuation_weight_pct : part de la ligne dans la valorisation (écran :
-                # « % Val. ») — numérateur = exactement ce que totV a cumulé.
-                if in_scope and valo_base is not None and totV > 0:
-                    rep_v = round(valo_base / totV * 100, 1)
-                else:
-                    rep_v = E
-
-                # Ligne "position"
-                rows.append({
-                    **ident,
-                    "row_type":               "position",
-                    "qty_total":              calc['tq'],
-                    "qty_remaining":          calc['remaining'],
-                    "wac":                    round(calc['wac'], 2),
-                    "wac_base":               round(calc['wac_base'], 4) if calc['wac_base'] is not None else E,
-                    "wac_base_currency":      display_cur if calc['wac_base'] is not None else E,
-                    "invested_remaining":     round(inv_rem, 2) if inv_rem is not None else E,
-                    "live_price":             round(calc['live'], 2) if calc['live'] is not None else E,
-                    "valuation":              round(valo_base, 2) if valo_base is not None else E,
-                    "change_pct":             round(calc['evol'] * 100, 1) if calc['evol'] is not None else E,
-                    "pnl":                    round(calc['gp'], 2) if calc['gp'] is not None else E,
-                    "weight_pct":             rep,
-                    "valuation_weight_pct":   rep_v,
-                    "price_source":           pos.get('priceSource', E),
-                    "price_date":             pos.get('priceDate',   E),
-                    "purchase_date":          E, "purchase_qty":            E,
-                    "purchase_price":         E, "purchase_fees":           E,
-                    "purchase_fx_rate":       E, "purchase_fx_rate_source": E,
-                    "purchase_total_invested": E, "purchase_lot_avg_cost":        E,
-                })
-
-                # Lignes "achat" (une par entrée purchases)
-                for pu in pos.get('purchases') or []:
-                    qty   = pu.get('qty')   or 0
-                    price = pu.get('price') or 0
-                    fees  = pu.get('fees')  or 0
-                    pu_ti  = round(qty * price + fees, 2)
-                    lot_avg_cost = round(pu_ti / qty, 2) if qty else E
-                    rows.append({
-                        **ident,
-                        "row_type":               "purchase",
-                        "qty_total":              E, "qty_remaining":   E,
-                        "wac":                    E, "wac_base":        E,
-                        "wac_base_currency":      E, "invested_remaining": E,
-                        "live_price":             E, "valuation":       E,
-                        "change_pct":             E, "pnl":             E,
-                        "weight_pct":             E, "valuation_weight_pct": E,
-                        "price_source":           E, "price_date":       E,
-                        "purchase_date":          pu.get('date',  E),
-                        "purchase_qty":           pu.get('qty',   E),
-                        "purchase_price":         pu.get('price', E),
-                        "purchase_fees":          pu.get('fees',  E),
-                        "purchase_fx_rate":       pu.get('fxRate') if pu.get('fxRate') is not None else E,
-                        "purchase_fx_rate_source": pu.get('fxRateSource') if pu.get('fxRateSource') is not None else E,
-                        "purchase_total_invested": pu_ti,
-                        "purchase_lot_avg_cost":       lot_avg_cost,
-                    })
-
-                # Ligne séparatrice (toutes cellules vides)
-                rows.append(dict(empty_row))
-
-            return rows
-
-        fx          = data.get('fxRates', {})
-        display_cur = data.get('settings', {}).get('currency', 'eur')
-
-        # ── 1. CTO live ───────────────────────────────────────────────────────
-        HEADERS_CTO_LIVE = [
-            "row_type", "id", "name", "isin", "ticker", "broker", "class", "currency",
-            "qty_total", "qty_remaining", "wac", "wac_base", "wac_base_currency",
-            "invested_remaining", "live_price", "valuation", "change_pct", "pnl",
-            "weight_pct", "valuation_weight_pct", "price_source", "price_date",
-            "purchase_date", "purchase_qty", "purchase_price", "purchase_fees",
-            "purchase_fx_rate", "purchase_fx_rate_source",
-            "purchase_total_invested", "purchase_lot_avg_cost",
-        ]
-        CTO_ID = ["id", "name", "ticker", "isin", "broker", "classe", "currency"]
-        cto_live_rows = build_live_rows(data.get('cto', []), CTO_ID, HEADERS_CTO_LIVE, data.get('ctoTrades', []))
-
-        # ── 2. Crypto live ────────────────────────────────────────────────────
-        HEADERS_CRYPTO_LIVE = [
-            "row_type", "id", "name", "ticker", "currency",
-            "qty_total", "qty_remaining", "wac", "wac_base", "wac_base_currency",
-            "invested_remaining", "live_price", "valuation", "change_pct", "pnl",
-            "weight_pct", "valuation_weight_pct", "price_source", "price_date",
-            "purchase_date", "purchase_qty", "purchase_price", "purchase_fees",
-            "purchase_fx_rate", "purchase_fx_rate_source",
-            "purchase_total_invested", "purchase_lot_avg_cost",
-        ]
-        CRYPTO_ID = ["id", "name", "ticker", "currency"]
-        crypto_live_rows = build_live_rows(data.get('crypto', []), CRYPTO_ID, HEADERS_CRYPTO_LIVE, data.get('cryptoTrades', []))
-
-        # ── 3 & 4. Sorties CTO + Crypto (qBought exclu ; isin absent de crypto) ──
-        CCY = display_cur.upper()
-        SORTIES_OPT_HEADERS = [f"total_buy_{CCY}", f"total_sell_{CCY}", f"pnl_{CCY}", "pnl_pct"]
-
-        def calc_sortie_opts(t, pos):
-            """[v3.0] Coût de base DATÉ calculé à l'export : wb = pos.wac_base_at(sellDate),
-            déjà en devise de reporting (plus de wacBaseAtSale figé ni de convert). pos est le
-            résultat calc_pos de la position d'origine, ou None si orpheline (posId sans position).
-            tb = qSold × wb ; None si wb indisponible (orpheline, aucun lot ≤ sellDate, lot non
-            résolu, sellDate absente). Totaux Options disponibles seulement si fxRateSell résolu
-            ET wb non None (double condition, miroir de calcTradeOptions JS — pas seulement fxRateSell)."""
-            q_sold, price_sell = t.get('qSold') or 0, t.get('priceSell') or 0
-            fees_sell = t.get('feesSell') or 0
-            wb = pos['wac_base_at'](t.get('sellDate')) if pos else None
-            ts = q_sold * price_sell - fees_sell if (q_sold > 0 and price_sell > 0) else 0
-            tb = q_sold * wb if wb is not None else None
-            fx_sell = t.get('fxRateSell')
-            resolved = fx_sell is not None and t.get('fxRateSellSource') != 'ko'
-            if resolved and tb is not None:
-                total_buy  = round(tb, 2)
-                total_sell = round(ts * fx_sell, 2)
-                pnl        = round(total_sell - total_buy, 2)
-                pct        = round(pnl / total_buy * 100, 1) if total_buy > 0 else ""
-            else:
-                total_buy = total_sell = pnl = pct = ""
-            return {f"total_buy_{CCY}": total_buy, f"total_sell_{CCY}": total_sell,
-                    f"pnl_{CCY}": pnl, "pnl_pct": pct}
-
-        HEADERS_CTO_SORTIES = [
-            "id", "name", "ticker", "isin", "currency", "pos_id",
-            "avg_cost_at_sale",
-            "sellDate", "qSold", "priceSell", "feesSell", "fxRateSell", "fxRateSellSource",
-        ] + SORTIES_OPT_HEADERS
-        HEADERS_CRYPTO_SORTIES = [
-            "id", "name", "currency", "pos_id",
-            "avg_cost_at_sale",
-            "sellDate", "qSold", "priceSell", "feesSell", "fxRateSell", "fxRateSellSource",
-        ] + SORTIES_OPT_HEADERS
-
-        def sortie_row(t, pos, ident=None):
-            """[v3.0] Ligne cession. pos = résultat calc_pos de la position d'origine (ou None si
-            orpheline). pos_id vide si orpheline ; avg_cost_at_sale = wac_base_at(sellDate) CALCULÉ
-            à l'export (devise de reporting), vide si indisponible (orpheline, aucun lot ≤ sellDate,
-            lot non résolu, sellDate absente). Ne lit JAMAIS wacBaseAtSale/wacBaseCurrency (supprimés)."""
-            wb = pos['wac_base_at'](t.get('sellDate')) if pos else None
-            r = {
-                "id":        t.get("id", ""),
-                # Identité dérivée, miroir de renderES : la position vivante (ident) fait foi,
-                # la copie figée sur la cession n'est qu'un fallback (position supprimée).
-                "name":      (ident or {}).get("name")   or t.get("name", ""),
-                "ticker":    (ident or {}).get("ticker") or t.get("ticker", ""),
-                "isin":      (ident or {}).get("isin")   or t.get("isin", ""),
-                "currency":  t.get("currency", ""),
-                "pos_id":    t.get("posId") if t.get("posId") is not None else "",
-                "avg_cost_at_sale":  round(wb, 4) if wb is not None else "",
-                "sellDate":  t.get("sellDate", ""),
-                "qSold":     t.get("qSold", ""),
-                "priceSell": t.get("priceSell", ""),
-                "feesSell":  t.get("feesSell", ""),
-                "fxRateSell":       t.get("fxRateSell") if t.get("fxRateSell") is not None else "",
-                "fxRateSellSource": t.get("fxRateSellSource") or "",
-            }
-            r.update(calc_sortie_opts(t, pos))
-            return r
-
-        # [v3.0] Lookup id → calc_pos(position) par scope, construit avant la boucle : fournit
-        # l'accesseur daté wac_base_at à sortie_row. .get(posId) → None si orpheline (posId sans position).
-        cto_pos_by_id    = {p.get('id'): calc_pos(p, data.get('ctoTrades', []))    for p in data.get('cto', [])}
-        crypto_pos_by_id = {p.get('id'): calc_pos(p, data.get('cryptoTrades', [])) for p in data.get('crypto', [])}
-        # Lookups d'IDENTITÉ (positions brutes) — distincts des lookups de CALCUL ci-dessus,
-        # qui contiennent le résultat de calc_pos et non les champs name/isin/ticker.
-        cto_ident_by_id    = {p.get('id'): p for p in data.get('cto', [])}
-        crypto_ident_by_id = {p.get('id'): p for p in data.get('crypto', [])}
-        cto_sorties_rows    = [sortie_row(t, cto_pos_by_id.get(t.get('posId')),    cto_ident_by_id.get(t.get('posId')))    for t in data.get('ctoTrades', [])]
-        crypto_sorties_rows = [sortie_row(t, crypto_pos_by_id.get(t.get('posId')), crypto_ident_by_id.get(t.get('posId'))) for t in data.get('cryptoTrades', [])]
-
-        # ── 5. Historique ─────────────────────────────────────────────────────
-        # currency injectée depuis settings ; classes aplati en class_<clé> (union triée)
-        historique = data.get('historique', [])
-        all_class_keys = sorted({k for h in historique for k in (h.get('classes') or {})})
-        HEADERS_HISTO  = ["year", "currency", "fxRate", "fxRateSource", "securities", "crypto", "total"] + [f"class_{k}" for k in all_class_keys]
-        histo_rows = []
-        for h in historique:
-            row = {
-                "year":         h.get('year',         ""),
-                "currency":     h.get('currency', display_cur),
-                "fxRate":       h.get('fxRate',       ""),
-                "fxRateSource": h.get('fxRateSource', ""),
-                "securities":   h.get('securities',   ""),
-                "crypto":       h.get('crypto',       ""),
-                "total":        h.get('total',        ""),
-            }
-            classes = h.get('classes') or {}
-            for k in all_class_keys:
-                row[f"class_{k}"] = classes.get(k, "")
-            histo_rows.append(row)
-
-        # ── 6. Summary (KPIs consolidés, devise Options) ─────────────────────────
-        def consolidated_totals(positions, trades):
-            """KPIs consolidés v2.0 (§4.10 Securities) : positions valorisées
-            (livePrice ET wacBase → invested_remaining non None). invested_remaining
-            déjà en devise de reporting (PAS de convert_fx) ; valo reste NATIVE (convert_fx)."""
-            inv = val = 0.0
-            for pos in positions:
-                c = calc_pos(pos, trades)
-                if not (pos.get('livePrice') and c['invested_remaining'] is not None):
-                    continue
-                inv += c['invested_remaining']
-                vv = convert_fx(c['valo'], pos.get('currency', ''), display_cur, fx)
-                if vv is not None:
-                    val += vv
-            return round(inv, 2), round(val, 2)
-
-        def realized_pnl(trades, pos_by_id):
-            """Σ pnl_<CCY> (= gpOpt) des cessions complètes — même condition que calc_sortie_opts
-            (fxRateSell résolu ET avg_cost_at_sale daté disponible). pos_by_id : lookup id → calc_pos
-            du scope, pour résoudre la position (ou None si orpheline) et son coût de base daté."""
-            total = 0.0
-            for t in trades:
-                v = calc_sortie_opts(t, pos_by_id.get(t.get('posId')))[f"pnl_{CCY}"]
-                if v != "":
-                    total += v
-            return round(total, 2)
-
-        sec_inv, sec_val = consolidated_totals(data.get('cto', []),    data.get('ctoTrades', []))
-        cry_inv, cry_val = consolidated_totals(data.get('crypto', []), data.get('cryptoTrades', []))
-
-        HEADERS_SUMMARY = ["metric", "value", "currency"]
-        summary_rows = [
-            {"metric": "total_valuation",        "value": round(sec_val + cry_val, 2),               "currency": CCY},
-            {"metric": "securities_invested",     "value": sec_inv,                                    "currency": CCY},
-            {"metric": "securities_valuation",    "value": sec_val,                                    "currency": CCY},
-            {"metric": "securities_pnl",          "value": round(sec_val - sec_inv, 2),               "currency": CCY},
-            {"metric": "securities_realized_pnl", "value": realized_pnl(data.get('ctoTrades', []), cto_pos_by_id),   "currency": CCY},
-            {"metric": "cryptos_invested",        "value": cry_inv,                                    "currency": CCY},
-            {"metric": "cryptos_valuation",       "value": cry_val,                                    "currency": CCY},
-            {"metric": "cryptos_pnl",             "value": round(cry_val - cry_inv, 2),               "currency": CCY},
-            {"metric": "cryptos_realized_pnl",    "value": realized_pnl(data.get('cryptoTrades', []), crypto_pos_by_id),"currency": CCY},
-        ]
-
-        # ── Assemblage ZIP ────────────────────────────────────────────────────
+        zip_name = f"export_{datetime.now().strftime('%Y%m%d')}.zip"
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("securities_live.csv",  make_csv(HEADERS_CTO_LIVE,    cto_live_rows))
-            zf.writestr("cryptos_live.csv",      make_csv(HEADERS_CRYPTO_LIVE, crypto_live_rows))
-            zf.writestr("securities_sales.csv", make_csv(HEADERS_CTO_SORTIES,    cto_sorties_rows))
-            zf.writestr("cryptos_sales.csv",    make_csv(HEADERS_CRYPTO_SORTIES, crypto_sorties_rows))
-            zf.writestr("history.csv",          make_csv(HEADERS_HISTO,       histo_rows))
-            zf.writestr("summary.csv",          make_csv(HEADERS_SUMMARY,      summary_rows))
+            for name, content in export_files(load_data()).items():
+                zf.writestr(name, content)
 
         body = zip_buffer.getvalue()
         self.send_response(200)

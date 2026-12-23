@@ -21,6 +21,14 @@ function strictNum(str){
   const s=String(str).trim();
   return /^-?\d+(\.\d+)?$/.test(s)?parseFloat(s):NaN;
 }
+// fxTyped(raw, initial) — l'utilisateur a-t-il modifié le taux prérempli d'une popup ? `initial` est la
+// chaîne exacte affichée à l'ouverture. Les fonctions manual*Fx ne sont appelées que si c'est vrai :
+// un taux laissé tel quel ne doit pas survivre, en 'manual', à un changement de date ou de devise.
+function fxTyped(raw,initial){
+  const p=strictNum(String(raw).replace(',','.'));
+  return !isNaN(p)&&p>0&&p!==strictNum(String(initial));
+}
+const fxPrefill=rate=>rate!=null?rate.toFixed(4):'';
 // parseCryptoTicker — source de vérité partagée avec portfolio_tracker.py (parse_crypto_ticker)
 // Toute modification des devises acceptées ou de la logique de parsing
 // doit être répercutée manuellement dans les deux fichiers.
@@ -28,12 +36,14 @@ let DATA=null,currentTab='dashboard',expanded={},pendingSettings=null,saveErrorM
 // Sous-vue par écran d'actifs (remplace les onglets Sales) : 'positions' | 'archived' | 'sales'
 // [v4.0] Troisième valeur 'archived'. État non persisté, propre à chaque onglet, réinitialisé
 // à 'positions' au rechargement de la page.
+// [v2.2] Quatrième valeur 'dividends', pour cto seulement.
 let spotView={cto:'positions',crypto:'positions'};
 let optNewBroker='',optNewBrokerErr=null,optNewClass='',optNewClassErr=null;
 let optShowNewBroker=false,optShowNewClass=false;
 let histoSortAsc=true;
 let lotSortAsc=true;   // [v3.0] direction du tri d'affichage des lots (non persisté, affichage seul)
 let saleSortAsc=true;  // [v3.0] direction du tri d'affichage des cessions par sellDate (non persisté)
+let divSortAsc=true;   // direction du tri d'affichage des dividendes par date de paiement (non persisté)
 let dashChartFilter='10Y';
 const fxSyncAttempted={ctoTrades:false,cryptoTrades:false};
 const TABS=[
@@ -173,8 +183,9 @@ async function syncAll(){
   await syncHistoFx();
   if((DATA.ctoTrades||[]).length) await syncFx('ctoTrades');
   if((DATA.cryptoTrades||[]).length) await syncFx('cryptoTrades');
-  if((DATA.cto||[]).some(p=>(p.purchases||[]).some(l=>l.date))) await syncLotFx('cto');
-  if((DATA.crypto||[]).some(p=>(p.purchases||[]).some(l=>l.date))) await syncLotFx('crypto');
+  if(hasLotToSync('cto')) await syncLotFx('cto');
+  if(hasLotToSync('crypto')) await syncLotFx('crypto');
+  if((DATA.ctoDivs||[]).length) await syncDivFx();
 }
 function toast(msg,bg){
   document.querySelectorAll('.toast').forEach(e=>e.remove());
@@ -468,79 +479,79 @@ const gpC=n=>n>=0?'gain':'loss';
 const nextId=a=>Math.max(0,...a.map(x=>x.id))+1;
 // Échappement HTML pour les valeurs injectées dans les popups (attributs value / contenu).
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-// calcPos(p, trades) — v3.0, partagée intégralement entre Securities (cto[]) et Cryptos (crypto[]).
-// `trades` = cessions du bloc Sales (ctoTrades ou cryptoTrades) ; filtrées par posId
-// pour dériver la quantité réellement détenue (remaining) ET le solde glissant temporel.
-// Voir spec Securities v3.0 §4.5 / §4.5bis.
-//   - wacBaseAt(T) : accesseur DATÉ (lots date ≤ T), recalculé à chaque appel — jamais figé.
-//   - wacBase      : résumé de la position (tous lots) — tout-ou-rien non restreint.
-//   - soldeMin     : minimum du solde cumulé sur la chronologie (achats + / ventes −),
-//                    distinct de remaining (solde final). soldeMin < 0 ⇒ brèche temporelle.
+// ---- Coût moyen au fil des mouvements (spec Securities §3.1, §3.2) ----
+// Miroir Python : lot_cost, lot_fx_ok, cost_run, calc_pos — à modifier dans les deux fichiers.
+// Un lot de coût nul (staking, titre gratuit) n'a besoin d'aucun taux : 0 vaut 0 dans toutes les devises.
+// La résolution se teste sur fxRateSource, jamais sur fxRate!=null : un taux invalidé garde sa valeur.
+const lotCost=l=>(l.qty||0)*(l.price||0)+(l.fees||0);
+const lotFxOk=l=>lotCost(l)===0||['ok','auto','manual'].includes(l.fxRateSource);
+// costRun(lots, sales) — parcours unique des lots et des ventes par date croissante : à date égale
+// les lots d'abord, les mouvements sans date en dernier. Fonction pure.
+//   - balance : solde glissant, jamais remis à zéro ; il sert à la brèche (soldeMin, breachDate) ;
+//   - stock   : remis à zéro sous QTY_EPS EN MÊME TEMPS que son coût, sinon un résidu flottant
+//               garderait un reste de coût et fausserait le rachat suivant ;
+//   - byDate  : coût moyen par jour de vente. Une brèche annule la valeur du jour entier.
+// Après une brèche (vente au-delà du stock), le coût n'est plus calculé, balance continue.
+function costRun(lots,sales){
+  const NO_DATE='\uffff';
+  const moves=[...lots.map(l=>({d:l.date||NO_DATE,k:0,l})),...sales.map(t=>({d:t.sellDate||NO_DATE,k:1,t}))]
+    .sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:a.k-b.k);
+  let balance=0,soldeMin=0,breachDate=null,breach=false,fxOk=true;
+  let stock=0,cost=0,costBase=0,avg=null,avgBase=null;
+  const byDate=new Map();
+  for(const m of moves){
+    if(m.k===0){
+      const q=m.l.qty||0,c=lotCost(m.l);
+      balance+=q;stock+=q;cost+=c;
+      if(!lotFxOk(m.l))fxOk=false;
+      if(c!==0)costBase+=c*(m.l.fxRate||0);
+      if(stock>QTY_EPS){avg=cost/stock;avgBase=costBase/stock;}
+      continue;
+    }
+    const q=m.t.qSold||0;
+    balance-=q;
+    if(balance<soldeMin)soldeMin=balance;
+    if(balance<-QTY_EPS&&!breach){breach=true;breachDate=m.t.sellDate||null;}
+    if(m.t.sellDate){
+      if(breach||!fxOk||avgBase==null)byDate.set(m.d,null);
+      else if(!byDate.has(m.d))byDate.set(m.d,avgBase);
+    }
+    if(breach)continue;
+    cost-=q*(avg||0);costBase-=q*(avgBase||0);stock-=q;
+    if(stock<QTY_EPS){stock=0;cost=0;costBase=0;}
+  }
+  const has=lots.some(l=>(l.qty||0)>0);
+  return{soldeMin,breachDate,breach,
+    wac:has&&!breach?avg:null,
+    wacBase:has&&!breach&&fxOk?avgBase:null,
+    investedRemaining:has&&!breach&&fxOk?costBase:null,
+    wacBaseAt:T=>T&&byDate.has(T)?byDate.get(T):null};
+}
+// calcPos(p, trades) — partagée intégralement entre Securities (cto[]) et Cryptos (crypto[]).
+// `trades` = cessions de l'onglet (ctoTrades ou cryptoTrades), filtrées ici par posId.
+//   - wac, wacBase      : coût moyen courant, natif / devise de reporting. null si indisponible ; 0 est
+//                         une vraie valeur (position de staking seul) — tester != null, jamais > 0.
+//   - investedRemaining : coût restant, DÉJÀ en devise de reporting — jamais de convert() dessus,
+//                         jamais recalculé en remaining × wacBase.
+//   - wacBaseAt(T)      : coût moyen appliqué aux ventes datées T, recalculé à chaque appel.
+//   - soldeMin          : minimum du solde glissant, distinct de remaining (solde final).
+// Ne lit jamais `kind` : une récompense de staking est un lot de coût nul, rien de plus.
 function calcPos(p,trades=[]){
   const purchases=p.purchases||[];
-  const tq=purchases.reduce((s,x)=>s+(x.qty||0),0);
-  const ti=purchases.reduce((s,x)=>s+((x.qty||0)*(x.price||0)+(x.fees||0)),0);
-  // Le test de résolution FX porte UNIQUEMENT sur fxRateSource
-  // (jamais sur fxRate!=null : un fxRate périmé reste non-null après invalidation).
-  const fxResolved=s=>s==='ok'||s==='auto'||s==='manual';
-  const wac=tq?ti/tq:0;                              // coût moyen natif — invariant aux ventes (ti/tq, jamais ti/remaining)
-
-  // Accesseur DATÉ (v3.0) : coût moyen pondéré des seuls lots date ≤ T, en devise de reporting.
-  // Règle FX tout-ou-rien DATE-RESTREINTE : ne teste que les lots ≤ T. Un lot postérieur non
-  // résolu ne bloque jamais wacBaseAt(T). Filtrage par date, jamais un gel/instantané :
-  // un lot antérieur ajouté après coup corrige le résultat au prochain rendu.
-  function wacBaseAt(T){
-    if(T==null)return null;
-    let tqUpTo=0,tiBaseUpTo=0,allResolved=true;
-    for(const x of purchases){
-      if(!x.date||x.date>T)continue;
-      tqUpTo+=(x.qty||0);
-      if(!fxResolved(x.fxRateSource))allResolved=false;
-      tiBaseUpTo+=((x.qty||0)*(x.price||0)+(x.fees||0))*(x.fxRate||0);
-    }
-    if(tqUpTo<=0||!allResolved)return null;
-    return tiBaseUpTo/tqUpTo;
-  }
-
-  // Résumé de la position (carte) : wacBase sur TOUS les lots (règle tout-ou-rien non restreinte).
-  const allFxResolved=purchases.every(x=>fxResolved(x.fxRateSource));   // vacuément vrai si aucun lot, mais wacBase reste null car tq=0
-  const wacBase=(tq>0&&allFxResolved)
-    ?purchases.reduce((s,x)=>s+((x.qty||0)*(x.price||0)+(x.fees||0))*(x.fxRate||0),0)/tq
-    :null;
-
   const linked=(trades||[]).filter(t=>t.posId===p.id);
+  const run=costRun(purchases,linked);
+  const tq=purchases.reduce((s,x)=>s+(x.qty||0),0);
+  const ti=purchases.reduce((s,x)=>s+lotCost(x),0);
   const soldQty=linked.reduce((s,t)=>s+(t.qSold||0),0);
   const remaining=tq-soldQty;                        // solde FINAL
-
-  // Solde glissant temporel (§4.5bis) : achats (+) et ventes (−) ordonnés par date croissante,
-  // achats avant ventes à date égale (on peut vendre ce qu'on a acheté le jour même).
-  const events=[];
-  purchases.forEach(x=>{if(x.date)events.push({date:x.date,amount:(x.qty||0)});});
-  linked.forEach(t=>{if(t.sellDate)events.push({date:t.sellDate,amount:-(t.qSold||0)});});
-  events.sort((a,b)=>{
-    if(a.date<b.date)return -1;
-    if(a.date>b.date)return 1;
-    return (a.amount>0?0:1)-(b.amount>0?0:1);        // départage à date égale : achats (+) avant ventes (−)
-  });
-  let solde=0,soldeMin=0,breachDate=null;
-  for(const e of events){
-    solde+=e.amount;
-    if(solde<soldeMin)soldeMin=solde;
-    if(solde<-QTY_EPS&&breachDate==null)breachDate=e.date;  // première date où le solde devient négatif
-  }
-
   // Brèche locale OU solde final négatif, à QTY_EPS près : aucun calcul sur quantité négative.
-  // Même tolérance que le bandeau temporel : avec un test strict, un résidu de −1e-16 vidait la
-  // valorisation et sortait la position des KPI sans qu'aucun signal ne s'allume.
-  const unavail=remaining<-QTY_EPS||soldeMin<-QTY_EPS;
-  const held=Math.max(remaining,0);                  // jamais un montant calculé sur un résidu négatif
-  // investedRemaining : DÉJÀ en devise de reporting (dérive de wacBase). Ne jamais ré-envelopper dans convert().
-  const investedRemaining=(wacBase!=null&&!unavail)?held*wacBase:null;
-  const valo=unavail?null:(p.livePrice?held*p.livePrice:0);   // en devise NATIVE
+  const unavail=run.breach||remaining<-QTY_EPS;
+  const valo=unavail?null:(p.livePrice?Math.max(remaining,0)*p.livePrice:0);   // en devise NATIVE
   const valoBase=(valo!=null&&p.currency)?convert(valo,p.currency,getCur().code):null;
+  const{investedRemaining}=run;
   const gp=(valoBase!=null&&investedRemaining!=null)?valoBase-investedRemaining:null;
   const evol=(gp!=null&&investedRemaining>0)?gp/investedRemaining:null;
-  return{tq,ti,wac,wacBase,wacBaseAt,soldQty,remaining,soldeMin,breachDate,investedRemaining,valo,gp,evol};
+  return{...run,tq,ti,soldQty,remaining,valo,gp,evol};
 }
 // [v4.0] isClosed — prédicat UNIQUE d'éligibilité à l'archivage (spec Securities v4.0 §4.9bis).
 // Source unique du badge « Closed » ET de la garde de archivePos : ne JAMAIS réécrire le test
@@ -563,12 +574,12 @@ function isClosed(p,trades){
   const c=calcPos(p,trades||[]);
   return Math.abs(c.remaining)<QTY_EPS&&c.remaining>-QTY_EPS&&c.soldeMin>-QTY_EPS;
 }
-// [v3.0] Coût de base DATÉ d'une cession — délègue à calcPos(pos).wacBaseAt(date).
-// pos peut être null (position orpheline) → null. Ne dépend que des lots d'achat, jamais des
-// cessions (d'où trades=[]) : recalculé à chaque rendu, jamais figé sur la cession.
-function wacBaseAt(pos,date){
+// Coût de base DATÉ d'une cession, recalculé à chaque rendu, jamais figé sur la cession.
+// pos peut être null (position orpheline) → null. `trades` = TOUTES les cessions de l'onglet, sans valeur
+// par défaut : les oublier redonnerait un coût faux dès qu'un lot suit une vente, sans erreur visible.
+function wacBaseAt(pos,date,trades){
   if(!pos)return null;
-  return calcPos(pos,[]).wacBaseAt(date);
+  return calcPos(pos,trades).wacBaseAt(date);
 }
 // [v3.0] Cession : plus aucun coût de base figé. ts = qSold×priceSell − feesSell (natif).
 // Le tb natif disparaît : le coût de base vient déjà en devise de reporting via wacBaseAt (calcTradeOptions).
@@ -616,13 +627,15 @@ function toggleExp(k){expanded[k]=!expanded[k];render();}
 // [v4.0] Sous-navigation à 3 segments Open positions | Archived | Sales — intégrée à l'en-tête
 // de l'écran d'actifs. L'ordre traduit la nature des objets (deux états d'une même entité, puis
 // les cessions) : Archived s'insère en DEUXIÈME position, Sales se décale en troisième (§4.14).
+// [v2.2] Dividends, en quatrième, n'existe que pour Securities.
 // Segment actif : état module non persisté, propre à chaque onglet, réinitialisé au rechargement.
 function setSpotView(type,v){spotView[type]=v;render();}
-// [v4.0] Routage du segment actif — 'positions' | 'archived' | 'sales'.
+// [v4.0] Routage du segment actif — 'positions' | 'archived' | 'sales' | 'dividends' (cto seulement).
 function renderAssetTab(type){
   const v=spotView[type]||'positions';
   if(v==='sales')return renderES(type);
   if(v==='archived')return renderArchived(type);
+  if(v==='dividends'&&type==='cto')return renderDivs();
   return renderSpot(type);
 }
 function subNav(type){
@@ -634,6 +647,7 @@ function subNav(type){
       <button class="subnav-btn ${v==='positions'?'active':''}" onclick="setSpotView('${type}','positions')">Open positions</button>
       <button class="subnav-btn ${v==='archived'?'active':''}" onclick="setSpotView('${type}','archived')">Archived</button>
       <button class="subnav-btn ${v==='sales'?'active':''}" onclick="setSpotView('${type}','sales')">Sales</button>
+      ${type==='cto'?`<button class="subnav-btn ${v==='dividends'?'active':''}" onclick="setSpotView('cto','dividends')">Dividends</button>`:''}
     </div>
   </div>`;
 }
@@ -931,6 +945,7 @@ function saveOptions(){
         return u;
       });
     }
+    DATA.ctoDivs=(DATA.ctoDivs||[]).map(d=>{const u={...d};invalidateFxSource(u,'fxRateSource');return u;});
     DATA.historique=(DATA.historique||[]).map(h=>{const u={...h};invalidateFxSource(u,'fxRateSource');return u;});
     for(const key of ['cto','crypto']){
       DATA[key]=(DATA[key]||[]).map(p=>({
@@ -956,7 +971,7 @@ function portfolioFormatError(d){
   const isRows=x=>Array.isArray(x)&&x.every(isObj);
   if(!isObj(d))return 'not a portfolio file';
   for(const k of ['cto','crypto','historique'])if(!(k in d))return 'not a portfolio file ("'+k+'" is missing)';
-  for(const k of ['cto','crypto','historique','ctoTrades','cryptoTrades'])
+  for(const k of ['cto','crypto','historique','ctoTrades','cryptoTrades','ctoDivs'])
     if(k in d&&!isRows(d[k]))return '"'+k+'" is not a list of entries';
   for(const k of ['cto','crypto'])
     if(d[k].some(p=>'purchases' in p&&!isRows(p.purchases)))return '"'+k+'" contains an invalid purchase list';
@@ -966,6 +981,7 @@ function portfolioFormatError(d){
 function portfolioSummary(d){
   return (d.cto.length+d.crypto.length)+' positions, '
     +((d.ctoTrades||[]).length+(d.cryptoTrades||[]).length)+' sales, '
+    +(d.ctoDivs||[]).length+' dividends, '
     +d.historique.length+' history rows';
 }
 // Aucune donnée n'est touchée avant la confirmation. DATA est ensuite relu depuis le serveur
@@ -998,10 +1014,12 @@ async function importJSON(input){
 // [v3.1] Les deux anciennes conditions gpOpt == null ont été RETIRÉES : gpOpt == null couvrait
 // aussi le coût de base incalculable (orphelin / aucun lot à la date de vente), qui n'est PAS un
 // problème FX → il relève désormais de shouldShowOrphanBanner. Détection FX = taux de vente
-// absent ou ko. La condition wacBase == null reste ici : c'est un vrai signal FX (règle tout-ou-rien
-// sur les lots), et getFx() vide reste la condition « aucun taux chargé ».
+// absent ou ko, et getFx() vide reste la condition « aucun taux chargé ».
+// [v2.2] La condition sur les lots teste les taux (hasUnresolvedLot) et non plus wacBase == null : wacBase
+// est aussi null en cas de brèche temporelle, qu'aucune synchronisation ne corrige. Une condition de plus
+// couvre les dividendes sans taux valide.
 // [v3.2] La condition 1 (fxRates vide) est le SEUL test global de cette fonction :
-// les conditions 2 à 5 itèrent sur cto/crypto/ctoTrades/cryptoTrades et sont donc
+// les conditions suivantes itèrent sur cto/crypto/ctoTrades/cryptoTrades/ctoDivs et sont donc
 // naturellement vides sur un portefeuille neuf, elle non. Sur une install vierge
 // (DEFAULT_DATA ne porte pas de clé fxRates → getFx() vaut {}), elle allumait le
 // bandeau sans qu'aucune donnée ne demande de conversion — un avertissement que
@@ -1011,19 +1029,21 @@ async function importJSON(input){
 // ici la logique de convert(), au prix d'un second point de vérité.
 // L'historique n'entre PAS dans ce périmètre : convertHistoRow lit h.fxRate porté
 // par la ligne, jamais la table fxRates.
+const hasUnresolvedLot=p=>(p.purchases||[]).some(l=>!lotFxOk(l));
 function shouldShowFxBanner(){
   const hasFxScope=(DATA.cto||[]).length>0||(DATA.crypto||[]).length>0
     ||(DATA.ctoTrades||[]).length>0||(DATA.cryptoTrades||[]).length>0;
   if(hasFxScope&&Object.keys(getFx()).length===0)return true;
-  if((DATA.cto||[]).some(p=>calcPos(p,DATA.ctoTrades).wacBase==null))return true;
-  if((DATA.crypto||[]).some(p=>calcPos(p,DATA.cryptoTrades).wacBase==null))return true;
+  if((DATA.cto||[]).some(hasUnresolvedLot))return true;
+  if((DATA.crypto||[]).some(hasUnresolvedLot))return true;
   if((DATA.ctoTrades||[]).some(t=>t.fxRateSell==null||t.fxRateSellSource==='ko'))return true;
   if((DATA.cryptoTrades||[]).some(t=>t.fxRateSell==null||t.fxRateSellSource==='ko'))return true;
+  if((DATA.ctoDivs||[]).some(d=>divAmountOpt(d)==null))return true;
   return false;
 }
 // [v2.2] hasArchivedFxCulprit — fonction DE TEXTE, jamais de déclenchement. Évaluée UNIQUEMENT
-// quand shouldShowFxBanner() est déjà vrai, elle dit si un déclencheur des conditions 2 ou 3 porte
-// sur une position archivée. Elle ne peut ni allumer ni éteindre le bandeau : si elle finit par
+// quand shouldShowFxBanner() est déjà vrai, elle dit si un lot, une cession ou un dividende sans taux
+// porte sur une position archivée. Elle ne peut ni allumer ni éteindre le bandeau : si elle finit par
 // conditionner un affichage, c'est qu'elle a été mal placée.
 // Motif : un lot resté 'ko' après un échec Frankfurter (date < 1999, erreur API) le reste
 // indéfiniment sur une archivée, le gel fermant la popup où le taux se saisit à la main. Le texte
@@ -1033,19 +1053,20 @@ function shouldShowFxBanner(){
 // serait un détour. Branche cessions : isPosArchived (Sales v3.2). Les deux formes sont la MÊME
 // expression, pas deux prédicats concurrents. Court-circuit au premier true.
 function hasArchivedFxCulprit(){
-  if((DATA.cto||[]).some(p=>p.archived===true&&calcPos(p,DATA.ctoTrades).wacBase==null))return true;
-  if((DATA.crypto||[]).some(p=>p.archived===true&&calcPos(p,DATA.cryptoTrades).wacBase==null))return true;
+  if((DATA.cto||[]).some(p=>p.archived===true&&hasUnresolvedLot(p)))return true;
+  if((DATA.crypto||[]).some(p=>p.archived===true&&hasUnresolvedLot(p)))return true;
   if((DATA.ctoTrades||[]).some(t=>(t.fxRateSell==null||t.fxRateSellSource==='ko')&&isPosArchived('cto',t.posId)))return true;
   if((DATA.cryptoTrades||[]).some(t=>(t.fxRateSell==null||t.fxRateSellSource==='ko')&&isPosArchived('crypto',t.posId)))return true;
+  if((DATA.ctoDivs||[]).some(d=>divAmountOpt(d)==null&&isPosArchived('cto',d.posId)))return true;
   return false;
 }
 // [v3.1] shouldShowOrphanBanner — bandeau « coût de base incalculable », DISTINCT et INDÉPENDANT
 // des bandeaux FX et temporel (les trois peuvent coexister). true si au moins une cession (cto ou
-// crypto) a tb == null : cession orpheline (position supprimée) ou aucun lot d'achat à la date de
-// vente. Lecture seule de calcTradeOptions, court-circuit au 1er true — aucun recalcul dupliqué.
+// crypto) a tb == null : cession orpheline (position supprimée), aucun lot d'achat à la date de
+// vente, ou ventes au-delà du stock détenu. Lecture seule de calcTradeOptions, court-circuit au 1er true — aucun recalcul dupliqué.
 function shouldShowOrphanBanner(){
-  if((DATA.ctoTrades||[]).some(t=>calcTradeOptions(t,posById('cto',t.posId)).tb==null))return true;
-  if((DATA.cryptoTrades||[]).some(t=>calcTradeOptions(t,posById('crypto',t.posId)).tb==null))return true;
+  if((DATA.ctoTrades||[]).some(t=>calcTradeOptions(t,posById('cto',t.posId),DATA.ctoTrades).tb==null))return true;
+  if((DATA.cryptoTrades||[]).some(t=>calcTradeOptions(t,posById('crypto',t.posId),DATA.cryptoTrades).tb==null))return true;
   return false;
 }
 // [v2.0] shouldShowTemporalBanner — bandeau de cohérence temporelle, DISTINCT et INDÉPENDANT
@@ -1125,6 +1146,8 @@ function renderDash(){
     return v!=null?s+v:s;
   },0);
   const kpiGP=kpiV-kpiI;
+  // Montants affichés dès qu'une position est au périmètre, y compris à 0,00 (portefeuille de staking seul).
+  const hasKpi=kpiPriced.length>0;
   const kpiPct=kpiI>0?kpiGP/kpiI:null;
   // [v2.2] Le `&&` porte l'invariant : hasArchivedFxCulprit n'est évaluée que si le bandeau est
   // DÉJÀ déclenché, et ne pilote qu'une phrase. Corollaire gratuit : la mention n'apparaît pas
@@ -1152,15 +1175,15 @@ function renderDash(){
   return`<div class="kpis">
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">Invested (${displayCur.toUpperCase()})</div>
-      <div class="kpi-value" style="color:var(--accent);font-size:21px">${kpiI?fmt(kpiI):'—'}</div>
+      <div class="kpi-value" style="color:var(--accent);font-size:21px">${hasKpi?fmt(kpiI):'—'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">Valuation (${displayCur.toUpperCase()})</div>
-      <div class="kpi-value" style="color:var(--accent);font-size:21px">${kpiV?fmt(kpiV):'—'}</div>
+      <div class="kpi-value" style="color:var(--accent);font-size:21px">${hasKpi?fmt(kpiV):'—'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">P&L (${displayCur.toUpperCase()})</div>
-      <div class="kpi-value ${gpC(kpiGP)}" style="font-size:21px">${kpiI?fmt(kpiGP):'—'}</div>
+      <div class="kpi-value ${gpC(kpiGP)}" style="font-size:21px">${hasKpi?fmt(kpiGP):'—'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">P&L %</div>
@@ -1179,7 +1202,7 @@ function renderDash(){
     ⚠️ Some positions have a negative stock at some point in time — check your buys and sales.
   </div>`:''}
   ${shouldShowOrphanBanner()?`<div style="background:var(--banner-bg);border:1px solid var(--banner-border);border-radius:6px;padding:8px 12px;margin-bottom:10px;font-size:11px;color:var(--banner-fg)">
-    ⚠️ Some sales reference a deleted position or have no purchase lot at their sell date — cost basis and P&L cannot be computed.
+    ⚠️ Some sales reference a deleted position, have no purchase lot at their sell date, or exceed the quantity held — cost basis and P&L cannot be computed.
   </div>`:''}
   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">
     ${makePie(ctoC.filter(p=>valoOk(p)).map(p=>({name:p.name||p.ticker||'?',valo:convertValo(p,p.c)})).filter(o=>o.valo!=null),'valo','name','Securities')}
@@ -1264,8 +1287,8 @@ function renderSpot(type){
       <td style="text-align:center;font-size:11px;color:var(--text2)">${p.currency?p.currency.toUpperCase():'—'}</td>
       <td class="r mono computed ${(c.remaining<-QTY_EPS||breach)?'error-cell':''}">${c.soldQty>0
         ?`<div style="color:var(--text2);font-size:10px">${fmtQ(c.tq)}</div><div style="color:var(--red);font-size:10px">−${fmtQ(c.soldQty)}</div><div style="border-top:1px solid var(--border);font-weight:700">${fmtQ(c.remaining)||'0'}</div>`
-        :fmtQ(c.remaining)}${breach?`<div style="color:var(--red);font-size:9px">Negative stock at ${c.breachDate}</div>`:''}</td>
-      <td class="r mono computed">${c.wac>0?fmtNative(c.wac,p.currency):''}</td>
+        :fmtQ(c.remaining)}${breach?`<div style="color:var(--red);font-size:9px">Negative stock${c.breachDate?' at '+c.breachDate:''}</div>`:''}</td>
+      <td class="r mono computed">${c.wac!=null?fmtNative(c.wac,p.currency):''}</td>
       <td class="r mono computed">${c.investedRemaining!=null?fmt(c.investedRemaining):''}</td>
       <td class="r mono">${(inScope&&totI>0)?fmtP(c.investedRemaining/totI):''}</td>
       <td class="${pBg(p)} mono">
@@ -1295,22 +1318,22 @@ function renderSpot(type){
         return 0;
       });
       lotEntries.forEach(({lot:pu,i})=>{
-        const ti2=(pu.qty||0)*(pu.price||0)+(pu.fees||0);
+        const ti2=lotCost(pu),free=ti2===0;
         const lotAvgCost=(pu.qty||0)?ti2/(pu.qty||0):0;
         // Ligne en affichage seul, non cliquable — édition via crayon dédié (lotDialog, inclut le
         // taux FX manuel) ; suppression isolée. Uniformisé avec le pattern Sales (§4.13).
         sub+=`<tr>
           <td class="mono">${pu.date||'<span style="color:var(--red)">— required —</span>'}</td>
           <td class="r mono">${fmtQ(pu.qty)}</td>
-          <td class="r mono">${pu.price!=null?fmtNative(pu.price,p.currency):''}</td>
+          <td class="r mono">${isStaking(pu)?STAKING_BADGE:''}${pu.price!=null&&!(isStaking(pu)&&free)?fmtNative(pu.price,p.currency):''}</td>
           <td class="r mono">${pu.fees!=null?fmtNative(pu.fees,p.currency):''}</td>
           <td class="r mono">${fmtNative(ti2,p.currency)}</td>
           <td class="r mono">${lotAvgCost?fmtNative(lotAvgCost,p.currency):''}</td>
-          <td class="${fxBg(pu.fxRateSource)}" style="font-size:12px">
-            ${fxIco(pu.fxRateSource)} ${pu.fxRate!=null?pu.fxRate.toFixed(2):'—'}
+          <td class="${free?'':fxBg(pu.fxRateSource)}" style="font-size:12px">
+            ${free?'—':`${fxIco(pu.fxRateSource)} ${pu.fxRate!=null?pu.fxRate.toFixed(2):'—'}`}
           </td>
           <td class="btn-col" style="white-space:nowrap">
-            <button class="btn btn-sm" onclick="lotDialog('${type}',${p.id},${i})" title="Edit buy">✏️</button>
+            <button class="btn btn-sm" onclick="lotDialog('${type}',${p.id},${i})" title="${isStaking(pu)?'Edit staking reward':'Edit buy'}">✏️</button>
             <button class="btn btn-red btn-sm" onclick="delPurch('${type}',${p.id},${i})">✕</button>
           </td></tr>`;
       });
@@ -1322,9 +1345,18 @@ function renderSpot(type){
           <td class="r mono" style="color:var(--accent)">—</td>
           <td class="r mono" style="font-weight:700;color:var(--accent)">${fmtNative(tf,p.currency)}</td>
           <td class="r mono" style="font-weight:700;color:var(--accent)">${fmtNative(c.ti,p.currency)}</td>
-          <td class="r mono" style="font-weight:700;color:var(--accent)">Avg cost: ${fmtNative(c.wac,p.currency)}</td>
+          <td class="r mono" style="font-weight:700;color:var(--accent)">Avg cost: ${c.wac!=null?fmtNative(c.wac,p.currency):'—'}</td>
           <td class="r mono" style="font-weight:700;color:var(--accent);white-space:nowrap">${c.wacBase!=null?'Opt: '+fmt(c.wacBase):'—'}</td>
           <td></td></tr>`;
+      }
+      let income='';
+      if(isCto){
+        const got=divsOf(p.id).map(divAmountOpt).filter(v=>v!=null);
+        if(got.length)income=`Dividends received: ${fmt(got.reduce((s,v)=>s+v,0))}`;
+      }else{
+        const staked=stakedQty(p);
+        const worth=p.livePrice&&p.currency?convert(staked*p.livePrice,p.currency,displayCur):null;
+        if(staked>0)income=`Staking received: ${fmtQMsg(staked)}${worth!=null?` (≈ ${fmt(worth)} at today's price)`:''}`;
       }
       rows+=`<tr><td colspan="${cols}" style="padding:0;border:none"><div class="sub">
         <div class="sub-header">
@@ -1332,12 +1364,16 @@ function renderSpot(type){
           <div style="display:flex;gap:6px">
             <button class="btn btn-blue btn-sm" onclick="addPurch('${type}',${p.id})">+ Buy</button>
             <button class="btn btn-blue btn-sm" onclick="sellFromPos('${type}',${p.id})">- Sell</button>
+            ${isCto
+              ?`<button class="btn btn-blue btn-sm" onclick="divDialog(${p.id})">+ Dividend</button>`
+              :`<button class="btn btn-blue btn-sm" onclick="stakingDialog(${p.id})">+ Staking</button>`}
           </div>
         </div>
         <table class="resp-tbl" style="min-width:500px">${colgroupSub}<thead><tr>
           <th><button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();toggleLotSort()" style="padding:2px 4px">${lotSortAsc?'↑':'↓'}</button> Date</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Fees</th>
           <th class="r">Total invested</th><th class="r">Lot avg cost</th><th>FX</th><th class="btn-col"></th>
         </tr></thead><tbody>${sub}</tbody></table>
+        ${income?`<div style="margin-top:6px;font-size:11px;color:var(--text2)">${income}</div>`:''}
       </div></td></tr>`;
     }
   });
@@ -1357,15 +1393,15 @@ function renderSpot(type){
     <div class="kpis">
       <div class="kpi">
         <div class="kpi-label">Invested (${displayCur.toUpperCase()})</div>
-        <div class="kpi-value" style="color:var(--accent)">${totI?fmt(totI):'—'}</div>
+        <div class="kpi-value" style="color:var(--accent)">${priced.length?fmt(totI):'—'}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Valuation (${displayCur.toUpperCase()})</div>
-        <div class="kpi-value" style="color:var(--accent)">${totV?fmt(totV):'—'}</div>
+        <div class="kpi-value" style="color:var(--accent)">${priced.length?fmt(totV):'—'}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">P&L (${displayCur.toUpperCase()})</div>
-        <div class="kpi-value ${gpC(totGP)}">${totI?fmt(totGP):'—'}</div>
+        <div class="kpi-value ${gpC(totGP)}">${priced.length?fmt(totGP):'—'}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">P&L %</div>
@@ -1414,7 +1450,7 @@ function renderArchived(type){
       <td style="text-align:center;font-size:11px;color:var(--text2)">${p.currency?p.currency.toUpperCase():'—'}</td>
       <td class="r mono">${fmtQ(c.tq)||'0'}</td>
       <td class="r mono">${fmtQ(c.soldQty)||'0'}</td>
-      <td class="r mono">${c.wac>0?fmtNative(c.wac,p.currency):'—'}</td>
+      <td class="r mono">${c.wac!=null?fmtNative(c.wac,p.currency):'—'}</td>
       <td class="mono" style="font-size:11px;color:var(--text2)">${p.archivedAt||'—'}</td>
       <td class="btn-col"><button class="btn btn-sm" onclick="restorePos('${type}',${p.id})" title="Restore position">↩ Restore</button></td>
     </tr>`;
@@ -1461,16 +1497,22 @@ function histoFxBg(source){
   if(source==='ko')return 'error-cell';
   return '';
 }
-// [v3.0] wb = wacBaseAt(pos, t.sellDate) — coût de base DÉJÀ en devise de reporting courante
+// Badges d'identification partagés par Sales et Dividends. « Deleted » et « Archived » s'excluent et ont un
+// effet OPPOSÉ sur le lien : une position archivée reste consultable (goToPos), une supprimée non.
+const badge=(text,bg,fg)=>`<span style="font-size:9px;background:var(${bg});color:var(${fg});border:1px solid var(--border);padding:1px 5px;border-radius:3px;white-space:nowrap;margin-left:4px">${text}</span>`;
+const DELETED_BADGE=badge('Deleted position','--err-bg','--err-fg');
+const ARCHIVED_BADGE=badge('Archived position','--computed-bg','--text2');
+const STAKING_BADGE=badge('Staking','--computed-bg','--text2');
+// wb = wacBaseAt(pos, t.sellDate, trades) — coût de base DÉJÀ en devise de reporting courante
 // (plus de tbDisplay/convert). tb = qSold×wb ; null si wb indisponible (orphelin, aucun lot ≤ date,
-// lot ≤ date non résolu).
+// lot payant ≤ date non résolu, vente au-delà du stock). `trades` = toutes les cessions de l'onglet.
 // [v3.1] tsOpt (Total S) est DÉCOUPLÉ de tb : il ne dépend que de qSold/priceSell/feesSell (via c.ts)
 // et de fxRateSell — jamais de la position. Il est calculable dès que fxRateSell est résolu (absent/ko
 // ⇒ null : c'est un vrai problème FX). gpOpt/pctOpt exigent TOUJOURS tsOpt != null ET tb != null —
 // pas de P&L sans coût de base (orphelin ⇒ Total S affiché mais G/P « — »). Retourne wb pour « Avg cost ».
-function calcTradeOptions(t,pos){
+function calcTradeOptions(t,pos,trades){
   const c=calcTrade(t);
-  const wb=wacBaseAt(pos,t.sellDate);
+  const wb=wacBaseAt(pos,t.sellDate,trades);
   const tb=wb!=null?(t.qSold||0)*wb:null;
   const fxOk=t.fxRateSell!=null&&t.fxRateSellSource!=='ko';
   const tsOpt=fxOk?c.ts*t.fxRateSell:null;
@@ -1484,7 +1526,7 @@ function calcTradeOptions(t,pos){
 function calcSalesKpis(type){
   const key=type==='cto'?'ctoTrades':'cryptoTrades';
   const trades=DATA[key]||[];
-  const complete=trades.map(t=>calcTradeOptions(t,posById(type,t.posId))).filter(o=>o.gpOpt!=null);
+  const complete=trades.map(t=>calcTradeOptions(t,posById(type,t.posId),trades)).filter(o=>o.gpOpt!=null);
   const totalB=complete.reduce((s,o)=>s+o.tb,0);
   const totalS=complete.reduce((s,o)=>s+o.tsOpt,0);
   const gpTotal=complete.reduce((s,o)=>s+o.gpOpt,0);
@@ -1556,10 +1598,10 @@ async function syncFx(key){
 }
 
 // Sync FX des lots d'achat (purchases[]) — symétrique de syncFx (Sales).
-// Retraite systématiquement tous les lots datés, y compris 'ok'/'manual'.
+// Retraite systématiquement tous les lots datés, y compris 'ok'/'manual', sauf ceux de coût nul.
+const hasLotToSync=type=>(DATA[type]||[]).some(p=>(p.purchases||[]).some(l=>l.date&&lotCost(l)!==0));
 async function syncLotFx(type){
-  const positions=DATA[type]||[];
-  if(!positions.some(p=>(p.purchases||[]).some(l=>l.date))){
+  if(!hasLotToSync(type)){
     toast('⚠️ No purchase lot to sync','#7f1d1d');return;
   }
   toast('⏳ Syncing lot FX rates '+type.toUpperCase()+'…','#1d4ed8');
@@ -1584,14 +1626,12 @@ async function syncHistoFx(){
   }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
 }
 // [v2.0] manualHistoFx — applique un taux manuel saisi dans le champ « FX rate (manual) » de
-// histoDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; no-op si égal au taux courant arrondi
-// à 4 décimales ; sinon fxRate=valeur, fxRateSource='manual' (§4.5). Accepte la virgule décimale.
+// histoDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; sinon fxRate=valeur, fxRateSource='manual'
+// (§4.5). Accepte la virgule décimale. Appelée seulement si fxTyped.
 function manualHistoFx(i,raw){
   const h=DATA.historique[i];if(!h)return;
   const p=strictNum(String(raw).replace(',','.'));
   if(isNaN(p)||p<=0)return;
-  const current=h.fxRate;
-  if(current!=null&&p===parseFloat(current.toFixed(4)))return;
   DATA.historique[i]={...h,fxRate:p,fxRateSource:'manual'};
   saveData();render();
 }
@@ -1602,13 +1642,6 @@ function renderES(type){
   const trades=DATA[key]||[];
   const kpi=calcSalesKpis(type);
   const cur=getCur().code.toUpperCase();
-  const delBadge=`<span style="font-size:9px;background:var(--err-bg);color:var(--err-fg);padding:1px 5px;border-radius:3px;white-space:nowrap;margin-left:4px">Deleted position</span>`;
-  // [v3.2] Badge « Archived position » (§4.12) — PASSIF, comme le badge « Closed » de Securities :
-  // il annonce la règle avant qu'elle ne morde. MUTUELLEMENT EXCLUSIF de « Deleted position »
-  // (isPosArchived exige que la position existe), et surtout d'effet OPPOSÉ sur le lien : celui-ci
-  // laisse l'identification CLIQUABLE — la position existe et reste consultable via goToPos, qui
-  // conduit au segment Archived. Ne pas factoriser les deux dans une branche « position anormale ».
-  const archBadge=`<span style="font-size:9px;background:var(--computed-bg);color:var(--text2);border:1px solid var(--border);padding:1px 5px;border-radius:3px;white-space:nowrap;margin-left:4px">Archived position</span>`;
   // [v3.0] Tri d'affichage par sellDate sur une COPIE {t,i} — jamais le tableau stocké.
   // upTrade/delTrade opèrent sur l'id réel de la cession (§4.11).
   const display=trades.map((t,i)=>({t,i})).sort((a,b)=>{
@@ -1619,7 +1652,7 @@ function renderES(type){
   });
   let rows=display.map(({t})=>{
     const pos=posById(type,t.posId);
-    const o=calcTradeOptions(t,pos);       // {wb,tb,tsOpt,gpOpt,pctOpt}
+    const o=calcTradeOptions(t,pos,trades);       // {wb,tb,tsOpt,gpOpt,pctOpt}
     const exists=posExists(type,t.posId);
     const archived=isPosArchived(type,t.posId);   // [v3.2] gel DÉRIVÉ à chaque rendu, jamais persisté
     // Identité dérivée : pos vivante prioritaire, copie figée en fallback (position supprimée).
@@ -1627,8 +1660,8 @@ function renderES(type){
     return`<tr>
     <!-- IDENTIFICATION (lecture seule, figée sur la cession) -->
     <td>${exists
-      ?`<span style="cursor:pointer;color:var(--accent);text-decoration:underline" onclick="goToPos('${type}',${t.posId})">${esc(nm)}</span>${archived?archBadge:''}`
-      :`${esc(nm)}${delBadge}`}</td>
+      ?`<span style="cursor:pointer;color:var(--accent);text-decoration:underline" onclick="goToPos('${type}',${t.posId})">${esc(nm)}</span>${archived?ARCHIVED_BADGE:''}`
+      :`${esc(nm)}${DELETED_BADGE}`}</td>
     ${isCto?`<td style="font-size:11px;color:var(--text2)">${esc((pos&&pos.isin)||t.isin||'')}</td>`:''}
     ${isCto?`<td style="font-size:11px;color:var(--text2)">${esc((pos&&pos.ticker)||t.ticker||'')}</td>`:''}
     <td style="text-align:center;font-size:11px;color:var(--text2)">${t.currency?t.currency.toUpperCase():'—'}</td>
@@ -1707,6 +1740,154 @@ function renderES(type){
     </tr>
     </thead><tbody>${rows}</tbody></table></div>
   </div>`;
+}
+
+// ---- Dividendes (spec Income §4.6 à §4.11) — onglet Securities seulement ----
+// DATA.ctoDivs = [{id,posId,date,amount,currency,fxRate,fxRateSource}], amount = net reçu. La clé peut
+// manquer dans un fichier ancien. Aucun dividende n'entre dans calcPos, les KPI des positions ni le P&L :
+// leur total ne vit que dans calcDivKpis.
+const divsOf=posId=>(DATA.ctoDivs||[]).filter(d=>d.posId===posId);
+// Montant en devise Options, au taux de la date de paiement. null si le taux n'est pas valide.
+// Miroir Python : dividend_amount.
+function divAmountOpt(d){
+  return d.fxRate!=null&&['ok','auto','manual'].includes(d.fxRateSource)?(d.amount||0)*d.fxRate:null;
+}
+function calcDivKpis(){
+  const all=(DATA.ctoDivs||[]).map(divAmountOpt),ok=all.filter(v=>v!=null);
+  return{total:ok.reduce((s,v)=>s+v,0),countFx:ok.length,countNoFx:all.length-ok.length};
+}
+function toggleDivSort(){divSortAsc=!divSortAsc;render();}
+function renderDivs(){
+  const kpi=calcDivKpis(),cur=getCur().code.toUpperCase();
+  const rows=[...(DATA.ctoDivs||[])].sort((a,b)=>{
+    const da=a.date||'',db=b.date||'';
+    return da===db?0:(da<db?-1:1)*(divSortAsc?1:-1);
+  }).map(d=>{
+    const pos=posById('cto',d.posId),amt=divAmountOpt(d);
+    const nm=esc((pos&&pos.name)||'(unnamed)');
+    return`<tr>
+      <td>${pos
+        ?`<span style="cursor:pointer;color:var(--accent);text-decoration:underline" onclick="goToPos('cto',${d.posId})">${nm}</span>${isPosArchived('cto',d.posId)?ARCHIVED_BADGE:''}`
+        :DELETED_BADGE}</td>
+      <td style="font-size:11px;color:var(--text2)">${esc(pos?pos.isin:'')}</td>
+      <td style="font-size:11px;color:var(--text2)">${esc(pos?pos.ticker:'')}</td>
+      <td style="text-align:center;font-size:11px;color:var(--text2)">${d.currency?esc(d.currency.toUpperCase()):'—'}</td>
+      <td class="mono">${esc(d.date)||'—'}</td>
+      <td class="r mono">${esc(fmtNative(d.amount,d.currency))}</td>
+      <td class="${fxBg(d.fxRateSource)}" style="font-size:12px">${fxIco(d.fxRateSource)} ${d.fxRate!=null?d.fxRate.toFixed(2):'—'}</td>
+      <td class="r mono">${amt!=null?fmt(amt):'—'}</td>
+      <td class="btn-col" style="white-space:nowrap">
+        <button class="btn btn-sm" onclick="divDialog(${d.posId},${d.id})" title="Edit dividend">✏️</button>
+        <button class="btn btn-red btn-sm" onclick="delDiv(${d.id})">🗑</button>
+      </td>
+    </tr>`;
+  }).join('');
+  return`<div class="card">
+    ${subNav('cto')}
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">Dividends (${cur})</div>
+        <div class="kpi-value" style="color:var(--accent)">${kpi.countFx?fmt(kpi.total):'—'}</div>
+        ${kpi.countNoFx?`<div style="color:var(--text2);font-size:11px">(${kpi.countNoFx} dividend${kpi.countNoFx>1?'s':''} without FX rate excluded)</div>`:''}
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="btn" onclick="syncDivFx()">🔄 Sync FX rates</button>
+    </div>
+    ${rows
+      ?`<div style="overflow-x:auto;max-width:100%"><table class="resp-tbl" style="min-width:760px">${makeColgroup([18,12,9,6,12,12,9,13,9])}<thead><tr>
+        <th>Name</th><th>ISIN</th><th>Ticker</th><th>CCY</th>
+        <th><button class="btn btn-ghost btn-sm" onclick="toggleDivSort()" style="padding:2px 4px">${divSortAsc?'↑':'↓'}</button> Payment date</th>
+        <th class="r">Amount</th><th>FX</th><th class="r">Amount (${cur})</th><th class="btn-col"></th>
+      </tr></thead><tbody>${rows}</tbody></table></div>`
+      :`<p style="color:var(--text2);font-size:12px">No dividend yet. Add one from an expanded position: + Dividend.</p>`}
+  </div>`;
+}
+async function syncDivFx(){
+  if(!(DATA.ctoDivs||[]).length){toast('⚠️ No dividend to sync','#7f1d1d');return;}
+  toast('⏳ Syncing dividend FX rates…','#1d4ed8');
+  try{
+    const j=await apiJson('/api/syncfx/cto-divs');DATA=j.data;
+    const n=j.fx_ok.length,f=j.fx_fail.length;
+    const ok=n>0||f===0;
+    toast((ok?'✅ ':'⚠ ')+'Dividend FX rates: '+n+' OK'+(f?' / '+f+' failed':''),ok?'#166534':'#7f1d1d');
+    render();
+  }catch(e){toast('❌ Sync failed: '+e.message,'#7f1d1d');}
+}
+// divDialog — création si divId omis, édition sinon. Gel d'archivage à l'OUVERTURE. Une création sur un
+// titre entièrement vendu ou datée d'avant le premier achat reste permise.
+async function divDialog(posId,divId){
+  const isEdit=divId!=null;
+  const div=isEdit?(DATA.ctoDivs||[]).find(d=>d.id===divId):null;
+  const pos=posById('cto',posId);
+  if(isEdit?!div:!pos)return;
+  if(isPosArchived('cto',posId)){toast(isEdit?DIV_ARCHIVED_READONLY_MSG:ARCHIVED_READONLY_MSG,'#7f1d1d');return;}
+  const optCur=getCur().code.toUpperCase();
+  const currency=(isEdit?div.currency:pos.currency)||'';
+  const curs=Object.keys(CURRENCIES);
+  const fxInitial=isEdit?fxPrefill(div.fxRate):'';
+  const fields=[
+    {key:'date',label:'Payment date',type:'date',value:isEdit?div.date||'':''},
+    {key:'amount',label:'Amount received',type:'number',value:isEdit&&div.amount?div.amount:''},
+    {key:'currency',label:'Currency',type:'select',value:currency,
+      options:[...(curs.includes(currency)?[]:[{value:'',label:''}]),...curs.map(c=>({value:c,label:c.toUpperCase()}))]}
+  ];
+  if(isEdit)fields.push({key:'fxManual',label:'FX rate ('+optCur+', manual)',type:'number',value:fxInitial});
+  const values=await showForm({
+    title:isEdit?'Edit dividend':'Dividend — '+(pos.name||'(unnamed)'),
+    fields,
+    validate:vals=>{
+      if(!vals.date.trim())return 'A payment date is required.';                               // DIV_DATE_REQUIRED
+      if(vals.date.trim()>isoToday())return 'Payment date cannot be in the future.';           // DIV_DATE_FUTURE
+      const a=strictNum(vals.amount);
+      if(isNaN(a)||a<=0)return 'Amount must be a number greater than 0.';                      // DIV_AMOUNT_INVALID
+      if(!vals.currency)return 'A currency is required.';                                      // DIV_CURRENCY_REQUIRED
+      if(isEdit&&vals.fxManual!==''&&!(strictNum(vals.fxManual)>0))
+        return 'FX rate must be a number greater than 0.';                                     // FX_RATE_INVALID
+      return null;
+    }
+  });
+  if(values==null)return;
+  const patch={date:values.date.trim(),amount:strictNum(values.amount),currency:values.currency};
+  if(isEdit){
+    upDiv(divId,patch);
+    // Après upDiv : un taux saisi l'emporte sur l'invalidation de la date ou de la devise.
+    if(fxTyped(values.fxManual,fxInitial))manualDivFx(divId,values.fxManual);
+    return;
+  }
+  const fx=resolveFx(patch.currency);
+  DATA.ctoDivs=[...(DATA.ctoDivs||[]),{id:nextId(DATA.ctoDivs||[]),posId,...patch,fxRate:fx.rate,fxRateSource:fx.source}];
+  saveData();
+  spotView.cto='dividends';
+  switchTab('cto');
+}
+// upDiv — point d'écriture en édition. Date ou devise changée ⇒ taux 1 si même devise, sinon 'ko'.
+function upDiv(id,patch){
+  DATA.ctoDivs=(DATA.ctoDivs||[]).map(d=>{
+    if(d.id!==id)return d;
+    const u={...d,...patch};
+    if((d.date||'')!==patch.date||d.currency!==patch.currency){
+      const fx=resolveFx(patch.currency);
+      if(fx.rate!=null){u.fxRate=fx.rate;u.fxRateSource=fx.source;}
+      else invalidateFxSource(u,'fxRateSource');
+    }
+    return u;
+  });
+  saveData();render();
+}
+// Symétrique de manualFx (Sales). Appelée seulement si fxTyped.
+function manualDivFx(id,raw){
+  const p=strictNum(String(raw).replace(',','.'));
+  if(isNaN(p)||p<=0)return;
+  DATA.ctoDivs=(DATA.ctoDivs||[]).map(d=>d.id===id?{...d,fxRate:p,fxRateSource:'manual'}:d);
+  saveData();render();
+}
+async function delDiv(id){
+  const div=(DATA.ctoDivs||[]).find(d=>d.id===id);
+  if(!div)return;
+  if(isPosArchived('cto',div.posId)){toast(DIV_ARCHIVED_READONLY_MSG,'#7f1d1d');return;}   // DIV_POS_ARCHIVED
+  if(!(await showConfirm('Delete?')))return;
+  DATA.ctoDivs=DATA.ctoDivs.filter(d=>d.id!==id);saveData();render();
 }
 
 // Historique
@@ -1857,17 +2038,22 @@ async function lotDialog(type,posId,lotIndex){
   if(isEdit&&!lot)return;
   const cur=pos.currency?pos.currency.toUpperCase():'?';
   const optCur=getCur().code.toUpperCase();
+  const staking=isEdit&&isStaking(lot);
+  const hasType=isEdit&&type==='crypto',hasFx=isEdit&&lotCost(lot)!==0;
+  const fxInitial=hasFx?fxPrefill(lot.fxRate):'';
   const fields=[
+    ...(hasType?[{key:'kind',label:'Type',type:'select',value:staking?'staking':'buy',
+      options:[{value:'buy',label:'Buy'},{value:'staking',label:'Staking reward'}]}]:[]),
     {key:'date',label:'Date',type:'date',value:lot?lot.date||'':''},
     {key:'qty',label:'Quantity',type:'number',value:lot&&lot.qty?lot.qty:''},
     {key:'price',label:'Unit price',type:'number',value:lot&&lot.price?lot.price:''},
     {key:'fees',label:'Fees',type:'number',value:lot&&lot.fees?lot.fees:''}
   ];
-  // FX manuel : uniquement en édition (§4.7, symétrique saleDialog) — un lot en création n'a pas encore de taux.
-  if(isEdit)fields.push({key:'fxManual',label:'FX rate ('+cur+'→'+optCur+', manual)',type:'number',
-    value:lot.fxRate!=null?lot.fxRate.toFixed(4):''});
+  // FX manuel : uniquement en édition (§4.7, symétrique saleDialog) — un lot en création n'a pas encore de taux,
+  // et un lot de coût nul n'en a pas besoin.
+  if(hasFx)fields.push({key:'fxManual',label:'FX rate ('+cur+'→'+optCur+', manual)',type:'number',value:fxInitial});
   const values=await showForm({
-    title:isEdit?'Edit buy':'Buy',
+    title:!isEdit?'Buy':staking?'Edit staking reward':'Edit buy',
     fields,
     validate:vals=>{
       if(!vals.date||!vals.date.trim())return 'A date is required.';                 // LOT_DATE_REQUIRED
@@ -1876,26 +2062,49 @@ async function lotDialog(type,posId,lotIndex){
       if(isNaN(q)||q<=0)return 'Quantity must be a number greater than 0.';          // LOT_QTY_INVALID
       if(vals.price!==''&&(isNaN(strictNum(vals.price))||strictNum(vals.price)<0))return 'Unit price must be a number ≥ 0.';
       if(vals.fees!==''&&(isNaN(strictNum(vals.fees))||strictNum(vals.fees)<0))return 'Fees must be a number ≥ 0.';
-      if(isEdit&&vals.fxManual!==''&&(isNaN(strictNum(vals.fxManual))||strictNum(vals.fxManual)<=0))
+      if(vals.kind==='staking'&&(strictNum(vals.price)>0||strictNum(vals.fees)>0))
+        return 'A staking reward has no cost: clear the price and fees, or choose Buy.';                // STAKING_HAS_COST
+      if(hasFx&&vals.fxManual!==''&&(isNaN(strictNum(vals.fxManual))||strictNum(vals.fxManual)<=0))
         return 'FX rate must be a number greater than 0.';                            // FX_RATE_INVALID
       return null;
     }
   });
   if(values==null)return;
   upPurch(type,posId,lotIndex,{date:values.date.trim(),qty:parseFloat(values.qty)||0,
-    price:parseFloat(values.price)||0,fees:parseFloat(values.fees)||0});
+    price:parseFloat(values.price)||0,fees:parseFloat(values.fees)||0,kind:values.kind});
   // FX manuel appliqué APRÈS upPurch : un taux saisi l'emporte sur l'invalidation liée au changement de date.
-  if(isEdit&&values.fxManual!=='')manualLotFx(type,posId,lotIndex,values.fxManual);
+  if(hasFx&&fxTyped(values.fxManual,fxInitial))manualLotFx(type,posId,lotIndex,values.fxManual);
+}
+// ---- Staking (spec Income §4.1 à §4.5) ----
+// Une récompense est un lot de coût nul portant kind='staking'. `kind` n'existe que sur ces lots :
+// absent = achat. Il ne sert qu'à l'affichage et à l'export, jamais au calcul.
+const isStaking=lot=>lot.kind==='staking';
+const stakedQty=pos=>(pos.purchases||[]).filter(isStaking).reduce((s,l)=>s+(l.qty||0),0);
+async function stakingDialog(posId){
+  const pos=posById('crypto',posId);
+  if(!pos)return;
+  if(pos.archived===true){toast(ARCHIVED_READONLY_MSG,'#7f1d1d');return;}
+  const values=await showForm({
+    title:'Staking reward — '+(pos.name||'(unnamed)'),
+    fields:[{key:'date',label:'Date',type:'date',value:''},{key:'qty',label:'Quantity received',type:'number',value:''}],
+    validate:vals=>{
+      if(!vals.date.trim())return 'A date is required.';                              // LOT_DATE_REQUIRED
+      if(vals.date.trim()>isoToday())return 'Date cannot be in the future.';          // LOT_DATE_FUTURE
+      const q=strictNum(vals.qty);
+      if(isNaN(q)||q<=0)return 'Quantity must be a number greater than 0.';          // LOT_QTY_INVALID
+      return null;
+    }
+  });
+  if(values==null)return;
+  upPurch('crypto',posId,null,{date:values.date.trim(),qty:strictNum(values.qty),price:0,fees:0,kind:'staking'});
 }
 // [v3.0] manualFx — applique un taux de vente manuel saisi dans le champ « FX rate (manual) »
-// de saleDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; no-op si égal au taux courant
-// arrondi à 4 décimales ; sinon fxRateSell=valeur, fxRateSellSource='manual' (§4.7).
+// de saleDialog (plus de showPrompt inline). Rejet si NaN/≤0 ; sinon fxRateSell=valeur,
+// fxRateSellSource='manual' (§4.7). Appelée seulement si fxTyped.
 function manualFx(key,id,raw){
   const trade=(DATA[key]||[]).find(x=>x.id===id);if(!trade)return;
   const p=strictNum(String(raw).replace(',','.'));
   if(isNaN(p)||p<=0)return;
-  const current=trade.fxRateSell;
-  if(current!=null&&p===parseFloat(current.toFixed(4)))return;
   DATA[key]=DATA[key].map(x=>x.id===id?{...x,fxRateSell:p,fxRateSellSource:'manual'}:x);
   saveData();render();
 }
@@ -1907,8 +2116,6 @@ function manualLotFx(type,posId,lotIndex,raw){
   const lot=(pos.purchases||[])[lotIndex];if(!lot)return;
   const p=strictNum(String(raw).replace(',','.'));
   if(isNaN(p)||p<=0)return;
-  const current=lot.fxRate;
-  if(current!=null&&p===parseFloat(current.toFixed(4)))return;
   DATA[type]=DATA[type].map(x=>{
     if(x.id!==posId)return x;
     const ps=[...x.purchases];ps[lotIndex]={...ps[lotIndex],fxRate:p,fxRateSource:'manual'};
@@ -1936,14 +2143,18 @@ function addPos(type){posDialog(type);}
 // puis refuser après le clic serait une double sollicitation pour un résultat nul (§9).
 // Le bouton reste visible et actionnable en toutes circonstances : le refus s'exprime à
 // l'activation, jamais par un bouton grisé — un contrôle désactivé n'énonce pas sa propre règle.
-// Le message cite le NOMBRE de cessions et l'endroit où les traiter (segment Sales) : un refus
+// Le message cite le NOMBRE de cessions et de dividendes et l'endroit où les traiter : un refus
 // sans itinéraire est une impasse.
 async function delPos(type,id){
   const key=type==='cto'?'ctoTrades':'cryptoTrades';
-  const linked=(DATA[key]||[]).filter(t=>t.posId===id);
-  if(linked.length>0){                                   // DELETE_HAS_SALES — aucune écriture, pas de showConfirm
-    toast('⚠️ Cannot delete: this position carries '+linked.length+' sale'+(linked.length>1?'s':'')
-      +'. Delete them in the Sales segment of this tab first, or archive the position instead.','#7f1d1d');
+  const nSales=(DATA[key]||[]).filter(t=>t.posId===id).length;
+  const nDivs=type==='cto'?divsOf(id).length:0;
+  if(nSales||nDivs){                                     // DELETE_HAS_SALES, DELETE_HAS_DIVIDENDS — aucune écriture
+    const plural=(n,word)=>n+' '+word+(n>1?'s':'');
+    const carried=[nSales&&plural(nSales,'sale'),nDivs&&plural(nDivs,'dividend')].filter(Boolean).join(' and ');
+    const where=[nSales&&'Sales',nDivs&&'Dividends'].filter(Boolean).join(' and ')+(nSales&&nDivs?' segments':' segment');
+    toast('⚠️ Cannot delete: this position carries '+carried+'. Delete them in the '+where
+      +' of this tab first, or archive the position instead.','#7f1d1d');
     return;
   }
   if(!(await showConfirm('Delete?')))return;
@@ -1956,6 +2167,8 @@ const ARCHIVED_READONLY_MSG='⚠️ This position is archived and read-only. Res
 // symétriquement au refus de suppression d'une position, qui renvoie vers le segment Sales :
 // les deux forment un circuit fermé, sans impasse.
 const SALE_ARCHIVED_READONLY_MSG='⚠️ This sale belongs to an archived position and is read-only. '
+  +'Restore the position from the Archived segment of this tab first, then come back here.';
+const DIV_ARCHIVED_READONLY_MSG='⚠️ This dividend belongs to an archived position and is read-only. '
   +'Restore the position from the Archived segment of this tab first, then come back here.';
 // [v4.0] archivePos — garde UNIQUE isClosed (jamais un test réécrit ici). Refus ⇒ information et
 // no-op strict, aucune écriture. archivedAt = date du jour, seul ordre de tri disponible pour une
@@ -1989,7 +2202,8 @@ function restorePos(type,id){
 }
 function addPurch(type,pid){lotDialog(type,pid);}
 // [v3.0] Point d'écriture lot — appelé par lotDialog. Création si lotIndex null, sinon édition.
-// `patch` = {date,qty,price,fees} déjà parsés/validés par lotDialog.
+// `patch` = {date,qty,price,fees,kind?} déjà parsés/validés par lotDialog ou stakingDialog. Seul
+// kind='staking' s'écrit ; toute autre valeur supprime la clé.
 // Édition avec date modifiée ⇒ invalidation fxRateSource → 'ko' (resync requise).
 function upPurch(type,pid,lotIndex,patch){
   DATA[type]=DATA[type].map(p=>{
@@ -1997,11 +2211,13 @@ function upPurch(type,pid,lotIndex,patch){
     const ps=[...(p.purchases||[])];
     if(lotIndex==null){
       const fx=resolveFx(p.currency);
-      ps.push({date:patch.date,qty:patch.qty,price:patch.price,fees:patch.fees,fxRate:fx.rate,fxRateSource:fx.source});
+      ps.push({date:patch.date,qty:patch.qty,price:patch.price,fees:patch.fees,fxRate:fx.rate,fxRateSource:fx.source,
+        ...(patch.kind==='staking'?{kind:'staking'}:{})});
     }else{
       const old=ps[lotIndex]||{};
       const dateChanged=(old.date||'')!==patch.date;
       const nl={...old,date:patch.date,qty:patch.qty,price:patch.price,fees:patch.fees};
+      if(patch.kind==='staking')nl.kind='staking';else delete nl.kind;
       if(dateChanged){
         const fx=resolveFx(p.currency);
         if(fx.rate!=null){nl.fxRate=fx.rate;nl.fxRateSource=fx.source;}
@@ -2071,8 +2287,8 @@ async function saleDialog(type,posId,tradeId){
   fields.push({key:'priceSell',label:'Unit price',type:'number',value:isEdit&&trade.priceSell?trade.priceSell:''});
   fields.push({key:'feesSell',label:'Fees',type:'number',value:isEdit&&trade.feesSell?trade.feesSell:''});
   // FX manuel : uniquement en édition (§4.7) — une cession en création n'a pas encore de taux.
-  if(isEdit)fields.push({key:'fxManual',label:'FX rate ('+curLabel+'→'+optCur+', manual)',type:'number',
-    value:trade.fxRateSell!=null?trade.fxRateSell.toFixed(4):''});
+  const fxInitial=isEdit?fxPrefill(trade.fxRateSell):'';
+  if(isEdit)fields.push({key:'fxManual',label:'FX rate ('+curLabel+'→'+optCur+', manual)',type:'number',value:fxInitial});
 
   const values=await showForm({
     title:isEdit?'Edit sale':'Sell — '+name,
@@ -2118,7 +2334,7 @@ async function saleDialog(type,posId,tradeId){
   }else{
     upTrade(key,tradeId,patch);   // invalide fxRateSellSource → 'ko' si sellDate a changé
     // FX manuel appliqué APRÈS upTrade : un taux saisi l'emporte sur l'invalidation de sellDate.
-    if(values.fxManual!=='')manualFx(key,tradeId,values.fxManual);
+    if(fxTyped(values.fxManual,fxInitial))manualFx(key,tradeId,values.fxManual);
   }
 }
 // [v3.0] upTrade — point d'écriture d'une cession, appelé par la validation de saleDialog
@@ -2170,8 +2386,8 @@ async function histoDialog(index){
     {key:'crypto',label:'Cryptos',type:'number',value:isEdit&&h.crypto?h.crypto:''},
   ];
   // FX manuel : champ 'text' (accepte la virgule décimale — type=number la rejetterait), édition seule.
-  if(isEdit)fields.push({key:'fxManual',label:'FX rate (manual)',type:'text',
-    value:h.fxRate!=null?h.fxRate.toFixed(4):''});
+  const fxInitial=isEdit?fxPrefill(h.fxRate):'';
+  if(isEdit)fields.push({key:'fxManual',label:'FX rate (manual)',type:'text',value:fxInitial});
   const values=await showForm({
     title:isEdit?'Edit year':'Add year',
     fields,
@@ -2208,7 +2424,7 @@ async function histoDialog(index){
   }else{
     upHisto(index,patch);   // invalide fxRateSource → 'ko' si year/currency change
     // FX manuel appliqué APRÈS upHisto : un taux saisi l'emporte sur l'invalidation year/currency.
-    if(values.fxManual!=='')manualHistoFx(index,values.fxManual);
+    if(fxTyped(values.fxManual,fxInitial))manualHistoFx(index,values.fxManual);
   }
 }
 // [v2.0] upHisto — point d'écriture appelé par la validation de histoDialog (plus par onchange).
