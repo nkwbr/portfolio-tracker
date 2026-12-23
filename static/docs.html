@@ -102,7 +102,7 @@ li{margin:5px 0}
 </tr>
 <tr>
 <td>Historical FX rates</td>
-<td>Frankfurter API (ECB) — purchase-lot cost basis, realized P&amp;L in the Sales views, annual History totals</td>
+<td>Frankfurter API (ECB) — purchase-lot cost basis, realized P&amp;L in the Sales views, dividends, annual History totals</td>
 </tr>
 <tr>
 <td>Frontend</td>
@@ -143,8 +143,10 @@ li{margin:5px 0}
 </tr>
 </tbody>
 </table>
+<p>Amounts are shown as soon as one position is in scope, even when they are <code>0.00</code> — a portfolio made only of staking rewards has an Invested of zero and still shows its P&amp;L.</p>
+<p>If a position in scope cannot be converted at <strong>today's</strong> rate, <strong>Valuation</strong>, <strong>P&amp;L</strong> and <strong>P&amp;L %</strong> show <code>—</code> rather than a partial total, which would read as a loss. <strong>Invested</strong> stays visible, since it uses historical rates only. A sync brings the figures back.</p>
 <p><strong>These four figures equal the sum of the Securities and Cryptos tabs.</strong> Adding up the Invested of both tabs gives exactly the Dashboard's Invested, and the same holds for the other three. If they ever disagree, something is wrong.</p>
-<p>A position takes part in these KPIs only if it has <strong>both</strong> a live price <strong>and</strong> a known cost basis. The cost basis requires every purchase lot to carry a resolved exchange rate — so a position with one unsynced lot rate has a valuation but no computable P&amp;L, and stays out of all four figures. Whenever that happens, the <strong>⚠️ Missing FX rates</strong> banner is already on screen, and a sync brings the position back in.</p>
+<p>A position takes part in these KPIs only if it has <strong>both</strong> a live price <strong>and</strong> a known cost basis. The cost basis requires every purchase lot to carry a resolved exchange rate (except lots that cost nothing, which need none) — so a position with one unsynced lot rate has a valuation but no computable P&amp;L, and stays out of all four figures. Whenever that happens, the <strong>⚠️ Missing FX rates</strong> banner is already on screen, and a sync brings the position back in.</p>
 <p>A position whose valuation is <strong>unavailable</strong> — because its running stock goes negative at some point in time (more sold than held on a given date) — is left out as well, exactly like a position without a price.</p>
 <blockquote>
 <p>The pie charts below use a <strong>wider</strong> scope: they include positions with a known value even when the cost basis is missing, since you do own them. Adding up the labels of a pie chart can therefore exceed the Valuation KPI. The gap only exists while a lot rate is unsynced.</p>
@@ -153,9 +155,9 @@ li{margin:5px 0}
 <h3>Consistency banners</h3>
 <p>Three independent banners may appear above the charts. Each covers a different kind of problem, and any combination of them can show at the same time:</p>
 <ul>
-<li><strong>⚠️ Missing FX rates</strong> — at least one exchange rate needed for a consolidation has not been synced yet. This is the only banner a sync can clear.</li>
+<li><strong>⚠️ Missing FX rates</strong> — at least one exchange rate needed for a consolidation has not been synced yet: today's rates, or the historical rate of a purchase lot, a sale or a dividend. Lots that cost nothing are ignored. This is the only banner a sync can clear.</li>
 <li><strong>⚠️ Negative stock</strong> — at least one Securities or Crypto position sells more than it holds at some point in time (its running stock goes below zero on a given date). This is a <strong>chronology</strong> problem: check the buy and sell dates and quantities of the flagged position.</li>
-<li><strong>⚠️ Cost basis unavailable</strong> — at least one sale references a <strong>deleted position</strong>, or has no purchase lot dated on or before its sell date. Its cost basis and P&amp;L cannot be computed. <strong>Syncing does not help here</strong> — the fix is either to restore the missing purchase history or to delete the affected sale.</li>
+<li><strong>⚠️ Cost basis unavailable</strong> — at least one sale references a <strong>deleted position</strong>, has no purchase lot dated on or before its sell date, or exceeds the quantity held at that date. Its cost basis and P&amp;L cannot be computed. <strong>Syncing does not help here</strong> — the fix is to complete or correct the buy and sell history, or to delete the affected sale.</li>
 </ul>
 <h3>Pie charts</h3>
 <p>Four breakdown charts, all expressed in the <strong>Options currency</strong> (converted at today's rate):
@@ -173,7 +175,7 @@ li{margin:5px 0}
 <p><a id="3-securities-tab"></a></p>
 <h2>3. Securities tab</h2>
 <p>Open positions in an ordinary securities account.</p>
-<p>The tab holds three views, switched by the sub-navigation at the top: <strong>Open positions</strong> (this section), <strong>Archived</strong> (positions you have closed and put away — see <a href="#archiving-a-position">Archiving a position</a>), and <strong>Sales</strong> (see <a href="#5-sales-tabs">section 5</a>). The first two are the two states a position can be in; the third lists completed disposals.</p>
+<p>The tab holds four views, switched by the sub-navigation at the top: <strong>Open positions</strong> (this section), <strong>Archived</strong> (positions you have closed and put away — see <a href="#archiving-a-position">Archiving a position</a>), <strong>Sales</strong> (see <a href="#5-sales-tabs">section 5</a>) and <strong>Dividends</strong> (see <a href="#dividends">Dividends</a>). The first two are the two states a position can be in; the third lists completed disposals; the fourth, the dividends you received.</p>
 <h3>Tab actions</h3>
 <p>Above the table, three buttons act on the whole tab:</p>
 <table>
@@ -249,7 +251,7 @@ li{margin:5px 0}
 <tr>
 <td>Avg cost</td>
 <td><strong>Computed</strong></td>
-<td>Weighted average cost per unit, fee-inclusive, in <strong>native</strong> currency (invariant to sales)</td>
+<td>Weighted average cost per unit of the quantity held, fee-inclusive, in <strong>native</strong> currency. A sale does not change it; a buy or a staking reward does. On a fully sold position, it keeps the value of the last sale</td>
 </tr>
 <tr>
 <td>Invested</td>
@@ -298,7 +300,8 @@ li{margin:5px 0}
 <ul>
 <li><strong>+ Add position</strong> / clicking a position's <strong>name</strong> → the position popup (Name, ISIN, Yahoo Ticker, Broker, Class).</li>
 <li><strong>+ Buy</strong> → the lot popup in creation mode (Date, Quantity, Unit price, Fees).</li>
-<li>The <strong>✏️ button at the end of a purchase row</strong> → the same popup, pre-filled, plus an <strong>FX rate (manual)</strong> field. The row itself is not clickable: the pencil is the single way in.</li>
+<li>The <strong>✏️ button at the end of a purchase row</strong> → the same popup, pre-filled, plus an <strong>FX rate (manual)</strong> field (absent when the lot cost nothing). The row itself is not clickable: the pencil is the single way in.</li>
+<li><strong>+ Dividend</strong> → the dividend popup (see <a href="#dividends">Dividends</a>).</li>
 </ul>
 <p>Nothing is written until you validate the popup; <strong>Cancel</strong> discards everything. Deleting a purchase lot asks for confirmation.</p>
 <p><strong>A lot date is mandatory.</strong> The date drives the whole dated cost-basis model (see below and <a href="#12-calculations">section 12</a>) — a lot cannot be saved without one.</p>
@@ -317,25 +320,60 @@ li{margin:5px 0}
 - Date, Qty, Price, Fees
 - Lot total = <code>qty × price + fees</code>
 - Lot avg cost = <code>total / qty</code>
-- <strong>FX</strong> — the historical rate (native → Options currency) at the lot's date, with a ⚪🟢🟡🔴 status indicator
+- <strong>FX</strong> — the historical rate (native → Options currency) at the lot's date, with a ⚪🟢🟡🔴 status indicator. A lot that cost nothing (price and fees at zero) shows <code>—</code>: zero is zero in every currency, so it needs no rate and the sync skips it
 - <strong>✏️</strong> to edit the lot, and <strong>✕</strong> to delete it (with confirmation)</p>
 <p>Editing a lot opens the lot popup, which also carries the <strong>FX rate (manual)</strong> field for that lot — the manual rate is entered there, alongside the other values, exactly as in the Sales view (see <a href="#11-historical-fx-rates-frankfurter">section 11</a>).</p>
 <p>The <strong>🔄 Sync FX rates</strong> button in the toolbar fetches these per-lot historical rates from Frankfurter. They are what let the tracker express <strong>Invested</strong> in the Options currency at each lot's <em>own</em> rate.</p>
-<p>The <strong>Total</strong> row shows the overall quantity, cumulative fees, total invested (native), the overall native WAC, and — when every lot's FX rate is resolved — the overall cost basis in the Options currency.</p>
+<p>The <strong>Total</strong> row shows the overall quantity, cumulative fees, total invested (native), the position's native average cost, and — when every lot's FX rate is resolved — its average cost in the Options currency. Quantity, fees and total cover <strong>all</strong> the lots ever bought, whereas the average cost follows the sales too: it can therefore differ from total ÷ quantity.</p>
+<p>If the position paid dividends, a line below the list shows <strong>Dividends received</strong>, in the Options currency.</p>
 <h3>Remaining quantity and negative-stock detection</h3>
-<p>The <strong>Qty</strong> column reflects the quantity <strong>still held</strong> (bought minus everything sold in the Sales view, matched by position). The tracker also tracks the <em>running</em> stock along the timeline (buys add, sales subtract, in date order). If that running stock ever drops below zero — you recorded a sale of more units than were held on that date — the position is flagged <strong>Negative stock at <code>&lt;date&gt;</code></strong> and its Valuation, P&amp;L and Weight become unavailable (shown blank) until the buy/sell history is corrected. The same situation raises the Dashboard's <strong>Negative stock</strong> banner (see <a href="#2-dashboard-tab">section 2</a>).</p>
+<p>The <strong>Qty</strong> column reflects the quantity <strong>still held</strong> (bought minus everything sold in the Sales view, matched by position). The tracker also tracks the <em>running</em> stock along the timeline (buys add, sales subtract, in date order). If that running stock ever drops below zero — you recorded a sale of more units than were held on that date — the position is flagged <strong>Negative stock at <code>&lt;date&gt;</code></strong> and its Avg cost, Invested, Valuation, P&amp;L and weights become unavailable (shown blank) until the buy/sell history is corrected. The same situation raises the Dashboard's <strong>Negative stock</strong> banner (see <a href="#2-dashboard-tab">section 2</a>).</p>
 <h3>Selling from a position</h3>
-<p>The <strong>- Sell</strong> button in the sub-table header opens the sale popup pre-scoped to that position (hidden when nothing remains to sell). See <a href="#5-sales-tabs">section 5</a> for how sales work.</p>
+<p>The <strong>- Sell</strong> button in the sub-table header opens the sale popup pre-scoped to that position. See <a href="#5-sales-tabs">section 5</a> for how sales work.</p>
+<p><a id="dividends"></a></p>
+<h3>Dividends</h3>
+<p>A dividend is recorded from its position: expand the row and click <strong>+ Dividend</strong>. Three fields, all mandatory:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Payment date</strong></td>
+<td>The day the money was credited — never in the future</td>
+</tr>
+<tr>
+<td><strong>Amount received</strong></td>
+<td>The total credited to your account, <strong>net</strong> of taxes and fees</td>
+</tr>
+<tr>
+<td><strong>Currency</strong></td>
+<td>Pre-filled with the position's currency. Change it if your broker credited another one (many pay in euros for a stock quoted in dollars)</td>
+</tr>
+</tbody>
+</table>
+<p>Nothing is fetched or estimated: there is no dividend yield, no forecast and no withholding-tax calculation. You enter what you actually received.</p>
+<p>The <strong>Dividends</strong> view opens after each entry. It shows a <strong>Dividends</strong> total in the Options currency, then one row per dividend: name (clickable), ISIN, ticker, currency, payment date, amount received, FX rate and converted amount. <strong>✏️</strong> edits a dividend, <strong>🗑</strong> deletes it after confirmation.</p>
+<ul>
+<li><strong>Exchange rate</strong> — each dividend is converted at the rate of its <strong>payment date</strong>, with the same status indicators as a sale (see <a href="#11-historical-fx-rates-frankfurter">section 11</a>). Until its rate is synced, a dividend shows <code>—</code> and stays out of the total, which says how many are excluded.</li>
+<li><strong>Separate from P&amp;L</strong> — a dividend changes neither Invested, nor Valuation, nor P&amp;L, nor Avg cost, nor the realized P&amp;L of a sale. The Dashboard does not include it either.</li>
+<li><strong>Reinvested dividend</strong> — record it twice: the dividend, then the buy.</li>
+<li><strong>Dates</strong> — a dividend paid after you sold everything can still be recorded, as long as the position is not archived.</li>
+<li><strong>Archived position</strong> — its dividends stay visible and counted, but are read-only until the position is restored.</li>
+</ul>
 <p><a id="archiving-a-position"></a></p>
 <h3>Archiving a position</h3>
 <p>Once a position is entirely sold, it keeps sitting in your list with zeros everywhere. <strong>Archiving</strong> puts it away without destroying it.</p>
-<p><strong>Why not just delete it?</strong> Because its sales survive it. Every sale's cost basis is recomputed from the purchase lots of its position, at the sale's own date — so deleting the position would strip its sales of their Total B and P&amp;L, permanently. Archiving keeps the lots and keeps those figures computable. For the same reason, <strong>a position that carries at least one sale cannot be deleted</strong>: the attempt is refused, with a message telling you how many sales are involved and where to find them.</p>
+<p><strong>Why not just delete it?</strong> Because its sales survive it. Every sale's cost basis is recomputed from the purchase lots of its position, at the sale's own date — so deleting the position would strip its sales of their Total B and P&amp;L, permanently. Archiving keeps the lots and keeps those figures computable. For the same reason, <strong>a position that carries at least one sale or one dividend cannot be deleted</strong>: the attempt is refused, with a message telling you how many are involved and where to find them.</p>
 <p><strong>When can a position be archived?</strong> When it is fully sold: nothing remaining, and no negative stock at any point in its timeline. A position meeting these conditions carries a <strong>Closed</strong> badge in the Open positions list. The badge is purely informative — nothing prompts you to archive, because a zero balance is a fact while closing a position is an intention only you can have. Selling everything while waiting for a better entry point is a perfectly good reason to leave a position open.</p>
 <p><strong>Archiving is always available as a button</strong>, even on a position that does not qualify: pressing it then explains why it is refused. A greyed-out button would not tell you the rule.</p>
 <p><strong>What archiving changes:</strong></p>
 <ul>
 <li>The position moves to the <strong>Archived</strong> view, out of the Open positions list</li>
-<li>It is <strong>frozen</strong>: its identity, its purchase lots, and its sales become read-only. Nothing about it can be edited or deleted</li>
+<li>It is <strong>frozen</strong>: its identity, its purchase lots, its sales and its dividends become read-only. Nothing about it can be edited or deleted</li>
 <li>Its price is no longer synced (there is nothing left to value)</li>
 <li>Its sales stay in the Sales view, fully visible and <strong>still counted</strong> in the realized P&amp;L — they carry an <strong>Archived position</strong> badge, and their name remains clickable, taking you to the Archived view</li>
 </ul>
@@ -409,16 +447,38 @@ li{margin:5px 0}
 <td><strong>Fetched from Yahoo Finance at sync — <code>—</code> before first sync</strong></td>
 <td><strong>Inferred from <code>id:currency</code> format</strong></td>
 </tr>
+<tr>
+<td>Income</td>
+<td>Dividends (<strong>+ Dividend</strong>, <strong>Dividends</strong> view)</td>
+<td>Staking rewards (<strong>+ Staking</strong>, see below)</td>
+</tr>
 </tbody>
 </table>
-<p>Everything else behaves like the Securities tab: the same <strong>Open positions / Archived / Sales</strong> sub-navigation, the same <strong>tab actions</strong> and four <strong>consolidated KPIs</strong>, a <strong>display-only table</strong>, creation/editing through the position and lot <strong>popups</strong> (lot editing via the row's <strong>✏️</strong>, FX rate included), <strong>mandatory lot dates</strong>, per-lot historical <strong>FX rates</strong> with a <strong>🔄 Sync FX rates</strong> button, per-row <strong>Invested / Valuation / P&amp;L</strong> in the Options currency, remaining-quantity tracking, <strong>negative-stock</strong> detection, and <strong>archiving</strong> with the same rules.</p>
+<p>Everything else behaves like the Securities tab: the same sub-navigation (<strong>Open positions / Archived / Sales</strong>, without Dividends), the same <strong>tab actions</strong> and four <strong>consolidated KPIs</strong>, a <strong>display-only table</strong>, creation/editing through the position and lot <strong>popups</strong> (lot editing via the row's <strong>✏️</strong>, FX rate included), <strong>mandatory lot dates</strong>, per-lot historical <strong>FX rates</strong> with a <strong>🔄 Sync FX rates</strong> button, per-row <strong>Invested / Valuation / P&amp;L</strong> in the Options currency, remaining-quantity tracking, <strong>negative-stock</strong> detection, and <strong>archiving</strong> with the same rules.</p>
 <h3>Ticker entry</h3>
 <p>The expected format is <code>id:currency</code> (see <a href="#9-ticker-formats">section 9</a>). It is validated when the position popup is saved: the currency is recalculated from the composite format, and an invalid format is rejected with an error message — nothing is written.</p>
 <p>As with CTO, changing the ticker invalidates the live price (sync required).</p>
+<p><a id="staking-rewards"></a></p>
+<h3>Staking rewards</h3>
+<p>Expand a crypto position and click <strong>+ Staking</strong>. Two fields: <strong>Date</strong> and <strong>Quantity received</strong>. There is no rate to enter: you record what actually reached your wallet, net of the validator's commission.</p>
+<p><strong>A reward costs nothing.</strong> It increases the quantity held without increasing Invested, so its whole value appears in the P&amp;L, and the average cost goes down.</p>
+<p><em>Example: 1 ETH bought at 2,000 €, 0.03 ETH received, live price 2,500 €. Quantity 1.03, Invested 2,000 €, Avg cost 1,941.75 €, Valuation 2,575 €, P&amp;L +575 €.</em></p>
+<p>In the purchase detail, a reward is a lot with a <strong>Staking</strong> badge in the Price column. Below the list, <strong>Staking received</strong> shows the quantity received since the beginning (even if part of it was sold later) and its value at today's price. That value is already included in Valuation and P&amp;L: do not add it.</p>
+<ul>
+<li><strong>Several rewards at once</strong> — group them by month or quarter, dated the last day of the period. If you sold during the period, enter the rewards received up to the sale first, dated no later than the sale; otherwise the sale is capped to the quantity known at its date.</li>
+<li><strong>Very small rewards</strong> — group anything below 0.000001: quantities are displayed with 6 decimals.</li>
+<li><strong>Reward paid in another token</strong> — record it on the position of that token, which may hold nothing but staking rewards.</li>
+<li><strong>Lost tokens (slashing)</strong> — record a sale at price 0.</li>
+<li><strong>Editing</strong> — the row's <strong>✏️</strong> opens the same two fields.</li>
+<li><strong>Free buys recorded before v2.2</strong> — a buy at price 0 stays a buy: its figures are the same, only the badge and the Staking received total are missing. To turn it into a reward, delete it and enter it again with <strong>+ Staking</strong>.</li>
+</ul>
+<blockquote>
+<p>Adding a reward dated before an existing sale lowers the cost of that sale, and therefore raises its realized P&amp;L — just as adding a forgotten buy would change it.</p>
+</blockquote>
 <hr />
 <p><a id="5-sales-tabs"></a></p>
 <h2>5. Sales views (Securities and Cryptos)</h2>
-<p>Record of completed disposals (partial or full sales). Each of the Securities and Cryptos tabs holds its own <strong>Sales</strong> view, reachable from the <strong>Open positions / Sales</strong> sub-navigation at the top of the tab.</p>
+<p>Record of completed disposals (partial or full sales). Each of the Securities and Cryptos tabs holds its own <strong>Sales</strong> view, reachable from the sub-navigation at the top of the tab.</p>
 <h3>How a sale is created — from the position</h3>
 <p>A sale is created <strong>only</strong> from its position, via the <strong>- Sell</strong> button in the Securities/Cryptos purchase sub-table. That opens the sale popup, where the asset's <strong>identity is fixed</strong> and shown read-only: Name, ISIN, Ticker and Currency are copied from the position — you never retype or re-validate them. You then enter only the <strong>sell side</strong>.</p>
 <p>The sale is <strong>decoupled</strong> from the position afterward: it keeps its own copy of the identity, so deleting the original position does not erase the sale (it is then marked <strong>Deleted position</strong>). But its <strong>cost basis stays linked</strong>: as long as the position exists, the cost basis is read back from its purchase lots at display time (see below).</p>
@@ -472,7 +532,7 @@ li{margin:5px 0}
 </tr>
 <tr>
 <td><strong>Avg cost</strong></td>
-<td><strong>Dated cost basis, recomputed live</strong> at every display — the fee-inclusive weighted average cost of the lots dated <strong>on or before the sell date</strong>, already in the Options currency. <code>—</code> if the position was deleted, has no lot on or before that date, or a relevant lot's FX rate is unresolved</td>
+<td><strong>Dated cost basis, recomputed live</strong> at every display — the fee-inclusive average cost of the units held <strong>on the sell date</strong>, already in the Options currency (see <a href="#12-calculations">section 12</a>). <code>—</code> if the position was deleted, has no lot on or before that date, a relevant lot's FX rate is unresolved, or this sale or an earlier one exceeds the quantity held</td>
 </tr>
 <tr>
 <td>Sell date / Qty / Unit price / Fees</td>
@@ -502,7 +562,7 @@ li{margin:5px 0}
 </table>
 <blockquote>
 <p><strong>Total S does not depend on the position.</strong> The sale proceeds are computed entirely from the sale's own data — quantity, unit price, fees and the sell-date rate. So a sale whose position was deleted still shows its <strong>Total S</strong>; only <strong>Total B</strong>, <strong>P&amp;L</strong> and <strong>P&amp;L %</strong>, which need a cost basis, fall back to <code>—</code>.</p>
-<p><strong>The cost basis is not frozen at the moment of sale.</strong> The <strong>Avg cost</strong> column is recomputed at every display from the position's current purchase lots — specifically, the average cost of the lots dated on or before the sell date. Add a forgotten earlier lot and the figure corrects itself; there is nothing to re-enter. Since a sale carries no buy side of its own, there is only <strong>one</strong> FX rate per sale (the sell-date rate); the buy-side conversion lives on the purchase lots themselves (their per-lot FX rate, <a href="#3-securities-tab">section 3</a>).</p>
+<p><strong>The cost basis is not frozen at the moment of sale.</strong> The <strong>Avg cost</strong> column is recomputed at every display from the position's buys and sales up to the sell date. Add a forgotten earlier lot and the figure corrects itself; there is nothing to re-enter. For the same reason, editing or deleting an old sale can change the cost of the sales that follow it. Since a sale carries no buy side of its own, there is only <strong>one</strong> FX rate per sale (the sell-date rate); the buy-side conversion lives on the purchase lots themselves (their per-lot FX rate, <a href="#3-securities-tab">section 3</a>).</p>
 </blockquote>
 <h3>Temporal quantity cap</h3>
 <p>The quantity you can sell on a given date is capped so that the position's <strong>running stock never goes negative on or after that date</strong>. Selling 5 units on a date when only 3 were held is rejected, even if 10 were bought later — you cannot sell in the past units you only acquired afterward. The message states how many were available at that date. When the sell date is after every buy and sale, this reduces to the plain remaining quantity.</p>
@@ -631,8 +691,20 @@ li{margin:5px 0}
 <td><strong>Options currency</strong> (via fixed FX rates)</td>
 </tr>
 <tr>
-<td>Individual Sales rows — Unit price / Avg cost / Fees</td>
+<td>Dividends view — total and converted amounts</td>
+<td><strong>Options currency</strong> (at each payment date's rate)</td>
+</tr>
+<tr>
+<td>Individual Sales rows — Unit price / Fees</td>
 <td>Native currency of the sale</td>
+</tr>
+<tr>
+<td>Individual Sales rows — Avg cost</td>
+<td><strong>Options currency</strong></td>
+</tr>
+<tr>
+<td>Dividends view — amount received</td>
+<td>Currency of the dividend</td>
 </tr>
 <tr>
 <td>History entry</td>
@@ -640,7 +712,7 @@ li{margin:5px 0}
 </tr>
 </tbody>
 </table>
-<p><strong>Changing the Options currency</strong> updates all consolidated displays (Dashboard, top banners, Sales KPIs). It also invalidates the <strong>fixed FX rates</strong> for all sales (Securities Sales and Crypto Sales): a warning toast is displayed and rates switch to 🔴 (see <a href="#11-historical-fx-rates-frankfurter">section 11</a>). 🟡 (manual) rates are also invalidated (they encoded a rate toward the previous Options currency and would produce incorrect results if kept). Outside of sales, it invalidates no positions, triggers no live price re-sync, and pre-fills no fields.</p>
+<p><strong>Changing the Options currency</strong> updates all consolidated displays (Dashboard, top banners, Sales KPIs). It also invalidates the <strong>fixed FX rates</strong> of all sales, purchase lots, dividends and History rows: a warning toast is displayed and rates switch to 🔴 (see <a href="#11-historical-fx-rates-frankfurter">section 11</a>). 🟡 (manual) rates are also invalidated (they encoded a rate toward the previous Options currency and would produce incorrect results if kept). It triggers no live price re-sync, and pre-fills no fields.</p>
 <h3>Brokers and asset classes</h3>
 <p>Configurable lists. Brokers and asset classes can be <strong>added</strong> and <strong>deleted</strong>; renaming is not available (an entry is removed and, if needed, re-created under a new name). Each list holds at most <strong>10 entries</strong>, and each name is limited to <strong>15 characters</strong>.</p>
 <p>Deleting an entry that is referenced by one or more Securities positions is <strong>not blocked</strong>: a confirmation dialog reports how many positions use it and warns that the corresponding field will be cleared in those positions. Only Securities positions are concerned — sales and History rows are not.</p>
@@ -649,12 +721,12 @@ li{margin:5px 0}
 <h3>Export / Import JSON</h3>
 <ul>
 <li><strong>Export</strong>: downloads <code>portfolio_data.json</code> — useful for backup or migration.</li>
-<li><strong>Import</strong>: checks that the file is a portfolio, asks for confirmation, then overwrites the current data.</li>
+<li><strong>Import</strong>: checks that the file is a portfolio, asks for confirmation (showing the number of positions, sales, dividends and history rows on each side), then overwrites the current data.</li>
 </ul>
 <p>If <code>portfolio_data.json</code> exists but cannot be read, the app shows an error screen and saves nothing. From that screen, import a backup (the unreadable file is first copied as <code>portfolio_data.unreadable-&lt;date&gt;.json</code>), or repair the file by hand and click <strong>Retry</strong>.</p>
 <h3>Export CSV (ZIP)</h3>
 <p>Clicking <strong>Export</strong> generates an <code>export_YYYYMMDD.zip</code> file containing
-6 timestamped CSV files. See <a href="#15-csv-export">section 15</a> for full details.</p>
+7 CSV files. See <a href="#15-csv-export">section 15</a> for full details.</p>
 <hr />
 <p><a id="8-currencies--complete-guide"></a></p>
 <h2>8. Currencies — complete guide</h2>
@@ -709,6 +781,11 @@ li{margin:5px 0}
 <td>Converted using each row's stored FX rate (Frankfurter at Dec 31, or today's rate for the current year)</td>
 </tr>
 <tr>
+<td>Dividends</td>
+<td>Options currency</td>
+<td>Converted at the payment-date FX rate</td>
+</tr>
+<tr>
 <td><strong>Total S (Sales)</strong></td>
 <td><strong>Options currency</strong></td>
 <td><strong>At the sell-date FX rate</strong></td>
@@ -750,6 +827,10 @@ Converting a historical purchase at <em>today's</em> exchange rate would be inac
 <td><strong>Crypto Sale</strong> (Crypto Sales view)</td>
 <td>Inherited from the position of origin at creation — read-only on the sale</td>
 </tr>
+<tr>
+<td><strong>Dividend</strong> (Securities)</td>
+<td>Chosen in the popup, pre-filled with the position's currency</td>
+</tr>
 </tbody>
 </table>
 <blockquote>
@@ -781,7 +862,7 @@ A ticker suffix identifies a trading venue, not a currency. The same suffix can 
 - <code>EURHKD=X</code> : EUR/HKD rate
 - <code>EURCNY=X</code> : EUR/CNY rate</p>
 <p>Stored in <code>portfolio_data.json</code> under the <code>fxRates</code> key, used for Dashboard consolidations and CTO/Crypto top banners.</p>
-<p><strong>Historical rates</strong> — fetched from the Frankfurter API (ECB), fixed at a specific date. Used for purchase-lot conversion (Invested), realized P&amp;L in the Sales views, and the History tab's annual totals. See <a href="#11-historical-fx-rates-frankfurter">section 11</a> for full details.</p>
+<p><strong>Historical rates</strong> — fetched from the Frankfurter API (ECB), fixed at a specific date. Used for purchase-lot conversion (Invested), realized P&amp;L in the Sales views, dividends, and the History tab's annual totals. See <a href="#11-historical-fx-rates-frankfurter">section 11</a> for full details.</p>
 <hr />
 <p><a id="9-ticker-formats"></a></p>
 <h2>9. Ticker formats</h2>
@@ -1013,11 +1094,12 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 <p><a id="11-historical-fx-rates-frankfurter"></a></p>
 <h2>11. Historical FX rates (Frankfurter)</h2>
 <h3>Overview</h3>
-<p>The Frankfurter API is used in three contexts:
+<p>The Frankfurter API is used in four contexts:
 1. <strong>Purchase lots (Securities and Cryptos)</strong> — a rate fixed at each lot's date, native → Options currency, to express Invested and per-row P&amp;L in the Options currency (see <a href="#3-securities-tab">section 3</a>).
 2. <strong>Securities Sales and Crypto Sales</strong> — a rate fixed at each sale's <strong>sell date</strong>, to convert the sale proceeds when computing realized P&amp;L.
-3. <strong>History tab</strong> — the rate at December 31 of each row's year, to convert annual totals to the Options currency in the Dashboard (see <a href="#6-history-tab">section 6</a>).</p>
-<p>All three use <strong>historical rates fixed at the relevant date</strong>, not the current rate. This matches standard broker behavior (Swissquote, etc.): realized P&amp;L in account currency is computed at the rate in effect on each transaction date.</p>
+3. <strong>History tab</strong> — the rate at December 31 of each row's year, to convert annual totals to the Options currency in the Dashboard (see <a href="#6-history-tab">section 6</a>).
+4. <strong>Dividends</strong> — a rate fixed at each dividend's <strong>payment date</strong> (see <a href="#dividends">Dividends</a>).</p>
+<p>All four use <strong>historical rates fixed at the relevant date</strong>, not the current rate. This matches standard broker behavior (Swissquote, etc.): realized P&amp;L in account currency is computed at the rate in effect on each transaction date.</p>
 <p>A sale stores a <strong>single</strong> rate:
 - <strong>fxRateSell</strong>: rate (native currency → Options currency) at the sell date.</p>
 <p>The buy-side conversion is not carried by the sale — it comes from the position's purchase lots, each converted at its own historical rate (context 1 above).</p>
@@ -1063,7 +1145,7 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 <li><strong>Native currency = Options currency</strong>: the rate is automatically 1.0 (no network call, source <code>auto</code>). Example: selling a EUR stock with Options = EUR.</li>
 </ul>
 <h3>FX rate states (status indicators)</h3>
-<p>Each sale's sell-date FX rate has a state, shown as a status indicator in the Sales table; purchase-lot rates use the same vocabulary. In both cases, manual entry is done inside the item's popup.</p>
+<p>Each sale's sell-date FX rate has a state, shown as a status indicator in the Sales table; purchase-lot and dividend rates use the same vocabulary. In every case, manual entry is done inside the item's popup.</p>
 <table>
 <thead>
 <tr>
@@ -1108,17 +1190,20 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 </table>
 <p>When a rate switches to 🔴, the previously calculated value is <strong>kept</strong> for reference but is no longer used in calculations until re-synced.</p>
 <h3>Rate synchronization</h3>
-<p>The <strong>🔄 Sync FX rates</strong> button in the toolbar of each Sales view:</p>
+<p>The <strong>🔄 Sync FX rates</strong> button in the toolbar of the Securities, Cryptos, Sales and Dividends views:</p>
 <ul>
-<li>Queries the Frankfurter API for all ⚪ or 🔴 rows</li>
+<li>Queries the Frankfurter API for every dated row, 🟢 rows included</li>
 <li><strong>Overwrites</strong> 🟡 (manual) rows: sync is date-based, not source-based</li>
-<li><strong>Skips</strong> 🟢 rows that are already up to date</li>
-<li>Displays a result toast: <code>FX rates: N OK / M failed</code></li>
+<li><strong>Ignores</strong> lots that cost nothing: they need no rate</li>
+<li>Keeps the previous rate of a row that fails</li>
+<li>Displays a result toast, such as <code>FX rates: N OK / M failed</code></li>
 </ul>
+<p>In the History tab, the same button skips the rows already at 🟢 with their December 31 rate.</p>
 <h3>Manual rate entry</h3>
-<p>In all three contexts — <strong>sale</strong>, <strong>purchase lot</strong> and <strong>History</strong> row — the rate is entered inside that item's own popup, in the <strong>FX rate (manual)</strong> field, which appears when editing an existing entry. There is no separate inline prompt anywhere.</p>
+<p>In all four contexts — <strong>sale</strong>, <strong>purchase lot</strong>, <strong>dividend</strong> and <strong>History</strong> row — the rate is entered inside that item's own popup, in the <strong>FX rate (manual)</strong> field, which appears when editing an existing entry. There is no separate inline prompt anywhere.</p>
 <p>Enter the exchange rate (e.g. <code>1.0742</code> for 1 USD = 1.0742 EUR).</p>
 <p>The source switches to 🟡 <code>manual</code>. This rate will be <strong>overwritten</strong> by the next FX sync.</p>
+<p>The field is pre-filled with the current rate, and only counts as a manual entry if you <strong>change</strong> it. If you change the date or the currency and leave the rate untouched, the old rate is invalidated (🔴), since it belonged to the old date.</p>
 <p><strong>Use cases:</strong> Frankfurter unavailable, historical rate not available (before 1999), or exact broker rate preferred — in that case, avoid re-syncing after entry.</p>
 <h3>Automatic rate invalidation</h3>
 <p>Rates automatically switch to 🔴 (<code>ko</code>) in the following cases:</p>
@@ -1139,17 +1224,21 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 <td>that lot's FX rate</td>
 </tr>
 <tr>
+<td><strong>Payment date</strong> or <strong>currency</strong> of a dividend changed</td>
+<td>that dividend's FX rate</td>
+</tr>
+<tr>
 <td><strong>Crypto position ticker</strong> changed (currency changes)</td>
 <td>that position's lot FX rates</td>
 </tr>
 <tr>
 <td><strong>Options currency</strong> changed in ⚙️ Options</td>
-<td><strong>all</strong> sale rates, <strong>all</strong> purchase-lot rates, and <strong>all</strong> History rates</td>
+<td><strong>all</strong> sale rates, <strong>all</strong> purchase-lot rates, <strong>all</strong> dividend rates, and <strong>all</strong> History rates</td>
 </tr>
 </tbody>
 </table>
 <p>🟡 (manual) rates follow the same invalidation rules: they switch to 🔴 if the date or currency is changed.</p>
-<p>When the Options currency changes, an orange <strong>warning toast</strong> is displayed: <code>⚠️ Display currency changed — FX rates for exits invalidated. Please re-sync.</code></p>
+<p>When the Options currency changes, an orange <strong>warning toast</strong> is displayed: <code>⚠️ Settings saved — display currency changed, FX rates for exits invalidated. Please re-sync.</code></p>
 <blockquote>
 <p>🟡 (manual) rates are also invalidated in this case. To preserve an exact broker rate after an Options currency change, re-enter it manually after the re-sync.</p>
 </blockquote>
@@ -1158,9 +1247,9 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 <h2>12. Calculations</h2>
 <p>This section details all calculation formulas used by the tracker.</p>
 <p>Two currencies coexist in every calculation. The <strong>native currency</strong> of the instrument — read from Yahoo Finance at sync for CTO positions, inferred from the composite ticker for Crypto positions — carries the raw inputs: unit prices, fees, and the average cost derived from them. The <strong>Options currency</strong> carries everything meant to be compared or added up across instruments: invested amounts, valuations, P&amp;L, weights, and all consolidated KPIs.</p>
-<p>The crossing point is the exchange rate, and <em>which</em> rate applies depends on what is being measured: cost figures use the <strong>historical</strong> rate of each purchase lot's own date, valuations use <strong>today's</strong> rate, and sale proceeds use the rate at the <strong>sell date</strong>. This is what the rest of this section spells out formula by formula.</p>
+<p>The crossing point is the exchange rate, and <em>which</em> rate applies depends on what is being measured: cost figures use the <strong>historical</strong> rate of each purchase lot's own date, valuations use <strong>today's</strong> rate, sale proceeds use the rate at the <strong>sell date</strong>, and dividends the rate at the <strong>payment date</strong>. This is what the rest of this section spells out formula by formula.</p>
 <h3>12.1 Position calculations (CTO or Crypto)</h3>
-<p>Each purchase lot has <code>qty</code>, <code>price</code>, <code>fees</code>, a <strong>required</strong> <code>date</code>, and a historical <code>fxRate</code> (native → Options currency, at the lot's date). Sales recorded in the Sales view are matched to the position. From this, the tracker derives:</p>
+<p>Each purchase lot has <code>qty</code>, <code>price</code>, <code>fees</code>, a <strong>required</strong> <code>date</code>, and a historical <code>fxRate</code> (native → Options currency, at the lot's date). Sales recorded in the Sales view are matched to the position. A staking reward is a lot whose price and fees are zero. From this, the tracker derives:</p>
 <h4>Total quantity bought (<code>tq</code>)</h4>
 <pre><code>tq = Σ purchases[i].qty
 </code></pre>
@@ -1171,16 +1260,29 @@ On coingecko.com, the <code>id</code> appears in the URL of the coin's page. For
 <p>Quantity still held after every recorded sale of this position. This — not <code>tq</code> — is what drives valuation and invested. <em>Example: 15 bought, 5 sold → <code>remaining = 10</code>.</em></p>
 <h4>Running stock and negative-stock detection</h4>
 <p>Buys (+) and sales (−) are walked in date order (a buy comes before a sale on the same date). The <strong>minimum</strong> the running stock reaches is tracked: if it ever goes below zero, the position has a <strong>negative stock</strong> (more sold than held at some point) and its valuation is marked unavailable. <em>Example: sell 6 on a date when only 5 had been bought → running stock hits −1 → flagged.</em></p>
-<h4>Native weighted average cost (<code>wac</code>)</h4>
-<pre><code>wac = ti / tq        where ti = Σ (qty × price + fees)
+<h4>Average cost, walked through the movements</h4>
+<p>Buys, staking rewards and sales are walked in date order (on the same date, buys and rewards come before sales). Two figures are carried along, the stock and its cost:</p>
+<pre><code>stock = 0 ; cost = 0
+
+buy or reward :  stock += qty
+                 cost  += (qty × price + fees) × fxRate
+sale          :  average cost = cost / stock
+                 cost  −= qSold × average cost
+                 stock −= qSold
+                 (if the stock reaches zero, the cost restarts from zero)
 </code></pre>
-<p>Fee-inclusive average cost per unit, in <strong>native</strong> currency. It is invariant to sales (always <code>ti / tq</code>, never <code>ti / remaining</code>). <em>Example: (10×150+5) + (5×160+5) = 2,310 over 15 → <code>wac = 154 €</code>.</em></p>
+<p>A sale takes its share of the cost away with it. What is bought afterwards never changes the cost of an earlier sale, and what was already sold never comes back into Invested.</p>
+<p><em>Example, Options currency = position currency: 10 bought at 100 €, 5 sold, then 5 bought at 160 €. After the sale, 5 units remain for 500 €. After the second buy, 10 units for 1,300 € → average cost 130 €, Invested 1,300 €.</em></p>
+<p>This walk gives the three figures below. They are recomputed at every display, never stored.</p>
+<p><strong>A lot that cost nothing needs no FX rate</strong> (price and fees at zero): zero is zero in every currency. Any other lot with an unresolved rate makes the converted figures unavailable (<code>—</code>) — <strong>all-or-nothing</strong>, never a partial cost.</p>
+<h4>Native average cost (<code>wac</code>)</h4>
+<p>The same walk without exchange rates, in <strong>native</strong> currency: this is the <strong>Avg cost</strong> column. On a fully sold position, it keeps the average cost of the last sale. Unavailable if the position has a negative stock.</p>
 <h4>Dated cost basis (<code>wacBaseAt(date)</code>)</h4>
-<p>The fee-inclusive weighted average cost of the lots dated <strong>on or before <code>date</code></strong>, converted to the Options currency at each lot's own historical <code>fxRate</code> — <strong>all-or-nothing</strong>: if any relevant lot's rate is unresolved, the result is unavailable (<code>—</code>). Recomputed at every display, never frozen. This is the accessor the Sales view uses for its <strong>Avg cost</strong> column, with <code>date</code> = the sell date.</p>
+<p>The average cost applied to the sales of that date, in the Options currency. It depends only on the movements up to that date. This is the <strong>Avg cost</strong> column of the Sales view, with <code>date</code> = the sell date. From the first sale that exceeds the quantity held, it is unavailable for that day's sales and all the following ones; earlier sales keep theirs.</p>
 <h4>Invested still held (<code>investedRemaining</code>)</h4>
-<pre><code>investedRemaining = remaining × wacBase
+<pre><code>investedRemaining = cost left at the end of the walk     (Options currency)
 </code></pre>
-<p>Cost basis of the quantity still held, in the <strong>Options currency</strong>. <code>wacBase</code> is the position-level dated cost basis over <em>all</em> lots (all-or-nothing on their FX rates). Unavailable if any lot rate is unresolved or the position has a negative stock.</p>
+<p>Cost basis of the quantity still held. Unavailable if any lot rate is unresolved (except lots that cost nothing) or the position has a negative stock.</p>
 <h4>Valuation (<code>valo</code>)</h4>
 <pre><code>valo = remaining × livePrice     (native), then converted to the Options currency
 </code></pre>
@@ -1191,7 +1293,7 @@ evol = gp / investedRemaining
 </code></pre>
 <p>Both in the Options currency: invested is converted at each lot's historical rate, valuation at today's rate. Unavailable if either side is missing.</p>
 <h3>12.2 Sale calculations (Securities Sales and Crypto Sales)</h3>
-<p>A sale carries only its <strong>sell side</strong> (<code>qSold</code>, <code>priceSell</code>, <code>feesSell</code>, <code>sellDate</code>, <code>fxRateSell</code>). Its <strong>cost basis is read back from the position's purchase lots at display time</strong> rather than being stored on the sale. <code>pos</code> is the position of origin (or none, if it was deleted).</p>
+<p>A sale carries only its <strong>sell side</strong> (<code>qSold</code>, <code>priceSell</code>, <code>feesSell</code>, <code>sellDate</code>, <code>fxRateSell</code>). Its <strong>cost basis is computed from the position's buys and sales at display time</strong> rather than being stored on the sale. <code>pos</code> is the position of origin (or none, if it was deleted).</p>
 <h4>Native sale total (<code>ts</code>)</h4>
 <pre><code>ts = qSold × priceSell − feesSell
 </code></pre>
@@ -1199,7 +1301,7 @@ evol = gp / investedRemaining
 <h4>Dated cost basis (<code>wb</code>)</h4>
 <pre><code>wb = wacBaseAt(pos, sellDate)          (Options currency, see §12.1)
 </code></pre>
-<p>The fee-inclusive weighted average cost of the lots dated on or before the sell date, converted at each lot's historical rate. <code>null</code> if the position was deleted, has no lot on or before the sell date, or a relevant lot's FX rate is unresolved — the whole sale then shows <code>—</code>.</p>
+<p>The fee-inclusive average cost of the units held on the sell date, converted at each lot's historical rate. <code>null</code> if the position was deleted, has no lot on or before the sell date, a relevant lot's FX rate is unresolved, or the sale (or an earlier one) exceeds the quantity held — <code>Total B</code> and <code>P&amp;L</code> then show <code>—</code>.</p>
 <h4>Buy total, Options currency (<code>tb</code>)</h4>
 <pre><code>tb = qSold × wb
 </code></pre>
@@ -1269,7 +1371,7 @@ evol = gp / investedRemaining
 <h4>Total valuation (Valuation KPI)</h4>
 <pre><code>Total valuation = Σ convert(position.valo, position.currency, optionsCurrency)   (today's rate)
 </code></pre>
-<p>The valuations of the positions in scope (<code>remaining × livePrice</code>) are summed after individual conversion to the Options currency at today's rate. Positions without a <code>livePrice</code>, without a resolved cost basis, with missing FX data, or with a negative stock are silently excluded. The <code>excludedCount</code> indicator on the Dashboard counts positions dropped from the <strong>breakdowns</strong> for a missing rate — not those left out of the KPIs for a missing cost basis, which the FX banner already reports.</p>
+<p>The valuations of the positions in scope (<code>remaining × livePrice</code>) are summed after individual conversion to the Options currency at today's rate. Positions without a <code>livePrice</code>, without a resolved cost basis, or with a negative stock are silently excluded. If a position in scope cannot be converted at today's rate, the total is not partial: Valuation, P&amp;L and P&amp;L % show <code>—</code>. The <code>excludedCount</code> indicator on the Dashboard counts positions dropped from the <strong>breakdowns</strong> for a missing rate — not those left out of the KPIs for a missing cost basis, which the FX banner already reports.</p>
 <p><em>Example, Options currency = EUR, two positions:</em>
 - <em>AAPL: valo = 2,000 USD, converted with <code>eurusd = 1.08</code> → 1,851.85 €</em>
 - <em>CW8.PA: valo = 1,500 €, already in EUR → 1,500 €</em>
@@ -1304,6 +1406,11 @@ P&amp;L %            = Consolidated P&amp;L / Total invested        (— when To
 <p>Sales missing either (⚪ status indicator) are excluded from this total and counted separately (shown below the KPI in gray). A ⚠️ No FX rate KPI lists the number of incomplete sales. The <strong>Total B</strong>, <strong>Total S</strong> and <strong>P&amp;L %</strong> KPIs share exactly the same perimeter.</p>
 <p>Sales attached to an <strong>archived</strong> position are included: archiving preserves the purchase lots, so the dated cost basis remains computable. Nothing about archiving changes a realized result.</p>
 <p>See <a href="#11-historical-fx-rates-frankfurter">section 11</a> for complete management of fixed FX rates.</p>
+<h3>12.8 Dividends</h3>
+<pre><code>converted amount = amount × fxRate        (rate at the payment date)
+Dividends        = Σ converted amounts    for dividends whose rate is resolved
+</code></pre>
+<p>Dividends without a resolved rate are left out of the total and counted below it. Dividends of archived positions are included. This total is separate: it enters neither the P&amp;L of the positions nor the realized P&amp;L of the sales.</p>
 <hr />
 <p><a id="13-price-synchronization"></a></p>
 <h2>13. Price synchronization</h2>
@@ -1312,14 +1419,14 @@ P&amp;L %            = Consolidated P&amp;L / Total invested        (— when To
 1. CTO price fetch via Yahoo Finance
 2. Crypto price fetch via CoinGecko (grouped by currency)
 3. Daily FX rate fetch via Yahoo Finance
-4. Historical FX rates (Frankfurter) for History rows, for sales, <strong>and for purchase lots</strong> — Securities and Cryptos alike</p>
+4. Historical FX rates (Frankfurter) for History rows, for sales, <strong>for purchase lots</strong> — Securities and Cryptos alike — <strong>and for dividends</strong></p>
 <p>Because it covers the per-lot rates too, this button alone is enough to bring a portfolio fully up to date; the per-screen buttons below are for targeted refreshes.</p>
 <h3>Per-tab 🔄 Sync prices button</h3>
 <p>Present on both the Securities and Cryptos tabs, and scoped to that tab: Yahoo Finance for Securities, CoinGecko for Cryptos, plus the daily FX rates in both cases.</p>
 <p><strong>Archived positions are skipped</strong> — nothing remains to value, and one fewer request is sent.</p>
 <h3>🔄 Sync FX rates button</h3>
-<p>Dedicated to <strong>historical</strong> rates, present on the Securities and Cryptos tabs (purchase lots), on the Sales views, and on the History tab. Queries Frankfurter for all rows without a valid rate. See <a href="#11-historical-fx-rates-frankfurter">section 11</a>.</p>
-<p><strong>Archived positions are included here</strong>, unlike the price sync. Their purchase lots are what makes their sales' cost basis computable — and changing the reporting currency invalidates every lot rate, archived or not. Skipping them would silently blank out the Total B and P&amp;L of all their sales, which is exactly what archiving exists to prevent.</p>
+<p>Dedicated to <strong>historical</strong> rates, present on the Securities and Cryptos tabs (purchase lots), on the Sales views, on the Dividends view, and on the History tab. Queries Frankfurter for the rows of that view. See <a href="#11-historical-fx-rates-frankfurter">section 11</a>.</p>
+<p><strong>Archived positions are included here</strong>, unlike the price sync. Their purchase lots are what makes their sales' cost basis computable — and changing the reporting currency invalidates every lot rate, archived or not. Skipping them would silently blank out the Total B and P&amp;L of all their sales, which is exactly what archiving exists to prevent. Their dividends are synced too, for the same reason.</p>
 <h3>Sync result toast</h3>
 <p>Displays for each type:
 - <code>Stocks: N ✅ M ❌</code> with the list of failed tickers in parentheses.
@@ -1372,7 +1479,7 @@ P&amp;L %            = Consolidated P&amp;L / Total invested        (— when To
       &quot;name&quot;: &quot;Bitcoin&quot;,
       &quot;ticker&quot;: &quot;bitcoin:usd&quot;,
       &quot;currency&quot;: &quot;usd&quot;,
-      &quot;purchases&quot;: [ ... ],
+      &quot;purchases&quot;: [ ..., {&quot;date&quot;: &quot;2026-03-31&quot;, &quot;qty&quot;: 0.002, &quot;price&quot;: 0, &quot;fees&quot;: 0, &quot;kind&quot;: &quot;staking&quot;, &quot;fxRate&quot;: null, &quot;fxRateSource&quot;: null} ],
       &quot;livePrice&quot;: 95000,
       &quot;priceSource&quot;: &quot;auto&quot;,
       &quot;priceDate&quot;: &quot;...&quot;
@@ -1407,15 +1514,27 @@ P&amp;L %            = Consolidated P&amp;L / Total invested        (— when To
       &quot;fxRateSource&quot;: &quot;frankfurter&quot;
     }
   ],
-  &quot;ctoDivs&quot;: [],
+  &quot;ctoDivs&quot;: [
+    {
+      &quot;id&quot;: 1,
+      &quot;posId&quot;: 1,
+      &quot;date&quot;: &quot;2024-05-16&quot;,
+      &quot;amount&quot;: 12.4,
+      &quot;currency&quot;: &quot;usd&quot;,
+      &quot;fxRate&quot;: 0.9196,
+      &quot;fxRateSource&quot;: &quot;ok&quot;
+    }
+  ],
   &quot;fxRates&quot;: { &quot;eurusd&quot;: 1.08, &quot;eurchf&quot;: 0.96, &quot;usdchf&quot;: 0.89, &quot;eurgbp&quot;: 0.85, &quot;eurjpy&quot;: 163.2, &quot;eurhkd&quot;: 8.41, &quot;eurcny&quot;: 7.78 }
 }
 </code></pre>
 <p><strong><code>cto[].currency</code></strong>: set by Yahoo Finance at each price sync. <code>null</code> or absent before first sync — displayed as <code>—</code> in the interface.</p>
 <p><strong><code>cto[].purchases[].date</code></strong>: <strong>mandatory</strong>. <strong><code>.fxRate</code> / <code>.fxRateSource</code></strong>: the lot's historical rate (native → Options currency) at its date, and its state — same value set as sales (below). Populated by the tab's <strong>🔄 Sync FX rates</strong>.</p>
+<p><strong><code>crypto[].purchases[].kind</code></strong>: optional. <code>"staking"</code> marks a staking reward; absent means a buy. It only affects display and export, never the calculations.</p>
+<p><strong><code>ctoDivs[]</code></strong>: the dividends. <code>date</code> is the payment date and <code>amount</code> the net amount received, in <code>currency</code>. <code>posId</code> links to the position, from which name, ISIN and ticker are read. No existing file needs converting.</p>
 <p><strong><code>cto[].archived</code> / <code>.archivedAt</code></strong>: optional. Present only on an archived position — their absence is the normal state of an open one, so no existing file needs converting. <code>archivedAt</code> records when the position was put away and is removed on restore.</p>
-<p><strong><code>ctoTrades[].posId</code></strong>: links the sale back to its position of origin, and is what the display uses to read the position's current <strong>name</strong>, <strong>ISIN</strong> and <strong>ticker</strong>. The <code>.name</code> / <code>.isin</code> / <code>.ticker</code> fields stored on the sale are a <strong>fallback</strong>, used only if the position no longer exists. <strong><code>.currency</code></strong> is different: it belongs to the sale itself and is never re-read from the position. The sale stores <strong>no</strong> buy side — its cost basis is recomputed at display time from the position's purchase lots (<code>wacBaseAt(sellDate)</code>).</p>
-<p><strong><code>fxRateSellSource</code> (Sales) and <code>purchases[].fxRateSource</code> (lots) values:</strong></p>
+<p><strong><code>ctoTrades[].posId</code></strong>: links the sale back to its position of origin, and is what the display uses to read the position's current <strong>name</strong>, <strong>ISIN</strong> and <strong>ticker</strong>. The <code>.name</code> / <code>.isin</code> / <code>.ticker</code> fields stored on the sale are a <strong>fallback</strong>, used only if the position no longer exists. <strong><code>.currency</code></strong> is different: it belongs to the sale itself and is never re-read from the position. The sale stores <strong>no</strong> buy side — its cost basis is recomputed at display time from the position's buys and sales (<code>wacBaseAt(sellDate)</code>).</p>
+<p><strong><code>fxRateSellSource</code> (Sales), <code>purchases[].fxRateSource</code> (lots) and <code>ctoDivs[].fxRateSource</code> (dividends) values:</strong></p>
 <table>
 <thead>
 <tr>
@@ -1455,7 +1574,7 @@ P&amp;L %            = Consolidated P&amp;L / Total invested        (— when To
 <h3>Overview</h3>
 <p>The <strong>Export</strong> button in the Options tab generates a timestamped ZIP file
 (<code>export_YYYYMMDD.zip</code>) downloadable directly from the browser.
-The ZIP contains 6 CSV files, one per data type plus a consolidated summary.</p>
+The ZIP contains 7 CSV files, one per data type plus a consolidated summary.</p>
 <p>No external dependency: the export uses only the Python standard
 library (<code>csv</code>, <code>zipfile</code>, <code>io</code>).</p>
 <h3>Generated files</h3>
@@ -1490,6 +1609,10 @@ library (<code>csv</code>, <code>zipfile</code>, <code>io</code>).</p>
 <tr>
 <td><code>summary.csv</code></td>
 <td>Consolidated KPIs across all tabs, in the Options currency</td>
+</tr>
+<tr>
+<td><code>securities_dividends.csv</code></td>
+<td>Dividends received on Securities positions</td>
 </tr>
 </tbody>
 </table>
@@ -1663,7 +1786,7 @@ followed by <code>valuation_weight_pct</code> (share of the tab's valuation tota
 </tr>
 </tbody>
 </table>
-<p><strong><code>cryptos_live.csv</code></strong> — 27 columns</p>
+<p><strong><code>cryptos_live.csv</code></strong> — 29 columns</p>
 <table>
 <thead>
 <tr>
@@ -1780,8 +1903,19 @@ followed by <code>valuation_weight_pct</code> (share of the tab's valuation tota
 <td>27</td>
 <td><code>purchase_lot_avg_cost</code></td>
 </tr>
+<tr>
+<td>28</td>
+<td><code>purchase_type</code></td>
+</tr>
+<tr>
+<td>29</td>
+<td><code>qty_staking</code></td>
+</tr>
 </tbody>
 </table>
+<blockquote>
+<p><strong>Staking columns.</strong> <code>purchase_type</code> is <code>buy</code> or <code>staking</code>, on purchase rows. <code>qty_staking</code> is the total quantity received as staking rewards, on position rows.</p>
+</blockquote>
 <h3>Sales file structure (Securities and Crypto)</h3>
 <p>The <code>securities_sales.csv</code> and <code>cryptos_sales.csv</code> files list one row per
 realized trade. The raw sell-side columns hold the trade data (in native
@@ -1800,10 +1934,10 @@ archiving changes no figure, and a fully sold position that has not been
 archived is already indistinguishable from one that has.</p>
 <p><strong>Cost basis computed at export.</strong> A sale stores no frozen buy average cost.
 <code>avg_cost_at_sale</code> is <strong>recomputed at export</strong> as the dated
-cost basis — the weighted average cost of the position's lots dated on or before
-the sell date, in the Options currency (see <a href="#12-calculations">section 12</a>). It
-is <strong>left empty</strong> when the position was deleted (<code>pos_id</code> empty), has no lot on
-or before the sell date, or a relevant lot's FX rate is unresolved. <code>pos_id</code>
+cost basis — the average cost of the units held on the sell date, in the Options
+currency (see <a href="#12-calculations">section 12</a>). It is <strong>left empty</strong> when the
+position was deleted, has no lot on or before the sell date, a relevant lot's FX
+rate is unresolved, or the sale (or an earlier one) exceeds the quantity held. <code>pos_id</code>
 links the sale back to its position of origin (empty if that position no longer
 exists).</p>
 <p><strong>Computed columns.</strong> <code>total_buy_&lt;CCY&gt;</code>, <code>total_sell_&lt;CCY&gt;</code> and <code>pnl_&lt;CCY&gt;</code>
@@ -2012,11 +2146,11 @@ inherits its currency from its position.</p>
 </tr>
 </tbody>
 </table>
-<p><code>currency</code> is injected from the settings (<code>settings.currency</code>). The <code>class_&lt;key&gt;</code>
+<p><code>currency</code> is the row's own currency. The <code>class_&lt;key&gt;</code>
 columns are generated dynamically from the union of all <code>classes</code> keys present
 across every history row, sorted alphabetically, and appended after the 7 fixed
 columns.</p>
-<p><strong><code>summary.csv</code></strong> — 3 columns, 9 rows</p>
+<p><strong><code>summary.csv</code></strong> — 3 columns, 10 rows</p>
 <p>Consolidated KPIs across all tabs, all expressed in the Options currency.</p>
 <table>
 <thead>
@@ -2041,7 +2175,7 @@ columns.</p>
 </tbody>
 </table>
 <p>The <code>currency</code> column repeats the Options currency code in uppercase (e.g. <code>EUR</code>)
-on every row. The nine <code>metric</code> rows, in order:</p>
+on every row. The ten <code>metric</code> rows, in order:</p>
 <table>
 <thead>
 <tr>
@@ -2086,22 +2220,85 @@ on every row. The nine <code>metric</code> rows, in order:</p>
 <td><code>cryptos_realized_pnl</code></td>
 <td>Crypto Sales — realized P&amp;L</td>
 </tr>
+<tr>
+<td><code>securities_dividends</code></td>
+<td>Securities Dividends — total received</td>
+</tr>
 </tbody>
 </table>
 <p><code>total_valuation</code> equals <code>securities_valuation + cryptos_valuation</code>. Each value
 is computed using the same conversion logic as the Dashboard and per-tab KPIs
-(see <a href="#12-calculations">section 12</a>): positions without a live price or without an
-available FX rate are excluded, and realized P&amp;L sums only the sales whose sell-date
-FX rate and dated cost basis are both available.</p>
+(see <a href="#12-calculations">section 12</a>): positions without a live price or without a
+resolved cost basis are excluded, and realized P&amp;L sums only the sales whose sell-date
+FX rate and dated cost basis are both available. Where the screen shows <code>—</code> because a
+position cannot be converted at today's rate, the valuation and P&amp;L rows are left empty.</p>
+<p><strong><code>securities_dividends.csv</code></strong> — 11 columns, one row per dividend</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Column</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>id</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>pos_id</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>name</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>ticker</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>isin</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>currency</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>payment_date</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>amount</code></td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>fx_rate</code></td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>fx_rate_source</code></td>
+</tr>
+<tr>
+<td>11</td>
+<td><code>amount_&lt;CCY&gt;</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>amount</code> is in the dividend's own currency, <code>amount_&lt;CCY&gt;</code> in the Options currency (left
+empty when the rate is unresolved). <code>name</code>, <code>ticker</code> and <code>isin</code> are read from the
+position.</p>
 <hr />
 <p><a id="16-info-tab"></a></p>
 <h2>16. Info tab</h2>
 <p>A short reference card: version and release date, author, the GitHub repository and the license. The <strong>📖 Documentation</strong> button opens this documentation in a new browser tab.</p>
 <hr />
-<p><em>Portfolio Tracker v2.1.1 — December 2026</em></p>
+<p><em>Portfolio Tracker v2.2 — December 2026</em></p>
 <hr>
 
-<p style="font-size:13px;color:#9ca3af;text-align:center;margin-top:40px">Portfolio Tracker v2.1.1 — 2026/12/23</p>
+<p style="font-size:13px;color:#9ca3af;text-align:center;margin-top:40px">Portfolio Tracker v2.2 — 2026/12/24</p>
 
 </div>
 </body>

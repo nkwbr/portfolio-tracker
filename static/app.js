@@ -863,8 +863,8 @@ function renderOptions(){
 function renderInfo(){
   return`<div class="card">
     <div style="display:flex;flex-direction:column;gap:6px;font-size:13px;margin-bottom:28px">
-      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Version</span><span>v2.1.1</span></div>
-      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Date</span><span>2026/12/23</span></div>
+      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Version</span><span>v2.2</span></div>
+      <div><span style="color:var(--text2);min-width:120px;display:inline-block">Date</span><span>2026/12/24</span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">Author</span><span>nkwbr</span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">GitHub</span><span><a href="https://github.com/nkwbr/portfolio-tracker" target="_blank">nkwbr/portfolio-tracker</a></span></div>
       <div><span style="color:var(--text2);min-width:120px;display:inline-block">License</span><span>MIT</span></div>

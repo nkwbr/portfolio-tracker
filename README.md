@@ -10,6 +10,10 @@ No cloud. No account. No subscription.
 - **Securities** — open positions with purchase history, weighted average
   cost, live valuation, P&L and weight per position
 - **Crypto positions** — same logic
+- **Staking rewards** — enter the quantity received: it adds to the position at
+  zero cost, so its value shows up in the P&L
+- **Dividends** — net amounts received on Securities, converted at the
+  payment-date rate, with their own total kept apart from the P&L
 - **Position archiving** — fully sold positions can be archived: they leave
   the active views and the dashboard aggregates, stop being price-synced and
   are frozen against edits, while their sales history stays intact and
@@ -20,8 +24,7 @@ No cloud. No account. No subscription.
   FX rates); crypto prices via CoinGecko public API — all free, no API key
   required; one-click Sync all covers prices and FX in one shot
 - **Sales tracking** — realized P&L for both Securities and Crypto disposals,
-  with a cost basis derived from the purchase lots actually held at the sale
-  date, and historical FX rates at transaction date (Frankfurter / ECB)
+  with an average cost that follows buys and sales in date order, and historical FX rates at transaction date (Frankfurter / ECB)
 - **Dashboard** — four consolidated KPIs (invested, valuation, P&L and P&L %,
   mirrored in the Securities and Cryptos tabs), pie charts by asset class /
   broker / position, annual trend chart and year-over-year snapshot
@@ -33,8 +36,8 @@ No cloud. No account. No subscription.
   in Options
 - **Three interface themes** — Terminal Pro, Private Bank and Bold Modern,
   switchable in Options
-- **CSV export** — timestamped ZIP with 6 CSV files (positions, sales,
-  history and consolidated summary); computed P&L columns included;
+- **CSV export** — timestamped ZIP with 7 CSV files (positions, sales,
+  dividends, history and consolidated summary); computed P&L columns included;
   no external dependency
 
 ---
@@ -53,7 +56,7 @@ All external APIs are free, require no account and no subscription:
 |-----|---------|--------------|
 | Yahoo Finance (`yfinance`) | Live stock prices and daily FX rates | No |
 | CoinGecko public API | Live crypto prices | No |
-| Frankfurter (ECB) | Historical FX rates — Sales (transaction date) + History snapshots (Dec 31) — from 1999-01-04 | No |
+| Frankfurter (ECB) | Historical FX rates — purchase lots, sales and dividends (transaction date) + History snapshots (Dec 31) — from 1999-01-04 | No |
 
 ---
 
@@ -64,6 +67,8 @@ All external APIs are free, require no account and no subscription:
 ![Securities](assets/securities.png)
 
 ![Sales](assets/sales.png)
+
+![Dividends](assets/dividends.png)
 
 ![Cryptos](assets/cryptos.png)
 
@@ -122,6 +127,18 @@ It can be backed up (Export JSON) or exported as CSV from the Options tab.
 If the file exists but cannot be read, the app says so and saves nothing until
 it is repaired or a backup is restored with Import JSON. The unreadable file is
 kept as `portfolio_data.unreadable-<date>.json`.
+
+---
+
+## Tests
+
+The calculations are covered by automated tests, run on fictitious data only:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Node.js is needed for the tests only, not to run the app.
 
 ---
 
