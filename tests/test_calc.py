@@ -232,6 +232,15 @@ class Export(unittest.TestCase):
         self.assertEqual([row[k] for k in ("wac", "wac_base", "invested_remaining", "valuation", "pnl")], [""] * 5)
         self.assertEqual(out["securities_sales.csv"][0]["avg_cost_at_sale"], "")
 
+    def test_summary_without_rate_of_the_day(self):
+        data = portfolio(cto=[position([lot("2025-01-01", 1, 100)], currency="usd")],
+                         crypto=[position([lot("2025-01-01", 1, 2000)])])
+        data["fxRates"] = {}
+        out = {r["metric"]: r["value"] for r in self.files(data)["summary.csv"]}
+        self.assertEqual([out[k] for k in ("total_valuation", "securities_invested", "securities_valuation",
+                                           "securities_pnl", "cryptos_valuation", "cryptos_pnl")],
+                         ["", "100.0", "", "", "2500.0", "500.0"])
+
     def test_dividends(self):
         divs = [dividend(1, "2025-05-01", 100, rate=0.9, source="ok"), dividend(2, "2025-06-01", 50),
                 dividend(3, "2025-06-02", 7, "eur", 1, "auto", pos_id=99)]

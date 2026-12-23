@@ -553,6 +553,10 @@ function calcPos(p,trades=[]){
   const evol=(gp!=null&&investedRemaining>0)?gp/investedRemaining:null;
   return{...run,tq,ti,soldQty,remaining,valo,gp,evol};
 }
+// valoKnown(calcs) — toutes les positions du périmètre des KPI sont-elles convertibles au taux du jour ?
+// Sinon Valuation, P&L et P&L % valent « — » : un total partiel se lirait comme une perte. Une valorisation
+// nulle (position soldée) n'a besoin d'aucun taux. Miroir Python : consolidated_totals.
+const valoKnown=calcs=>calcs.every(p=>p.c.gp!=null||p.c.valo===0);
 // [v4.0] isClosed — prédicat UNIQUE d'éligibilité à l'archivage (spec Securities v4.0 §4.9bis).
 // Source unique du badge « Closed » ET de la garde de archivePos : ne JAMAIS réécrire le test
 // ailleurs (deux tests séparés dérivent, et un badge affiché sur une ligne que le bouton refuse
@@ -1148,7 +1152,8 @@ function renderDash(){
   const kpiGP=kpiV-kpiI;
   // Montants affichés dès qu'une position est au périmètre, y compris à 0,00 (portefeuille de staking seul).
   const hasKpi=kpiPriced.length>0;
-  const kpiPct=kpiI>0?kpiGP/kpiI:null;
+  const hasValo=hasKpi&&valoKnown(kpiPriced);
+  const kpiPct=hasValo&&kpiI>0?kpiGP/kpiI:null;
   // [v2.2] Le `&&` porte l'invariant : hasArchivedFxCulprit n'est évaluée que si le bandeau est
   // DÉJÀ déclenché, et ne pilote qu'une phrase. Corollaire gratuit : la mention n'apparaît pas
   // quand la seule cause est la condition 1 (fxRates vide), qui n'a aucun coupable identifiable.
@@ -1179,11 +1184,11 @@ function renderDash(){
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">Valuation (${displayCur.toUpperCase()})</div>
-      <div class="kpi-value" style="color:var(--accent);font-size:21px">${hasKpi?fmt(kpiV):'—'}</div>
+      <div class="kpi-value" style="color:var(--accent);font-size:21px">${hasValo?fmt(kpiV):'—'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">P&L (${displayCur.toUpperCase()})</div>
-      <div class="kpi-value ${gpC(kpiGP)}" style="font-size:21px">${hasKpi?fmt(kpiGP):'—'}</div>
+      <div class="kpi-value ${hasValo?gpC(kpiGP):''}" style="font-size:21px">${hasValo?fmt(kpiGP):'—'}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label" style="font-size:12px">P&L %</div>
@@ -1249,6 +1254,7 @@ function renderSpot(type){
     return v!=null?s+v:s;
   },0);
   const totGP=totV-totI;
+  const hasValo=priced.length>0&&valoKnown(priced);
   // [v4.3] cols SUIT le nombre de <th> (colspan de la sous-ligne des lots) : +1 avec « % Val. ».
   const cols=isCto?19:16;
   // [v4.0] Dernière colonne élargie (Archive + Delete) : redistribution INTERNE, somme constante
@@ -1397,15 +1403,15 @@ function renderSpot(type){
       </div>
       <div class="kpi">
         <div class="kpi-label">Valuation (${displayCur.toUpperCase()})</div>
-        <div class="kpi-value" style="color:var(--accent)">${priced.length?fmt(totV):'—'}</div>
+        <div class="kpi-value" style="color:var(--accent)">${hasValo?fmt(totV):'—'}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">P&L (${displayCur.toUpperCase()})</div>
-        <div class="kpi-value ${gpC(totGP)}">${priced.length?fmt(totGP):'—'}</div>
+        <div class="kpi-value ${hasValo?gpC(totGP):''}">${hasValo?fmt(totGP):'—'}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">P&L %</div>
-        <div class="kpi-value ${totI>0?gpC(totGP/totI):''}">${totI>0?fmtP(totGP/totI):'—'}</div>
+        <div class="kpi-value ${hasValo&&totI>0?gpC(totGP/totI):''}">${hasValo&&totI>0?fmtP(totGP/totI):'—'}</div>
       </div>
     </div>
     <div class="toolbar">

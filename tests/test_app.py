@@ -183,6 +183,20 @@ class ScreensAndOptions(unittest.TestCase):
         r = run_js(portfolio(), self.KPI)
         self.assertEqual((r["spot"], r["dash"]), (["—"] * 4, ["—"] * 4))
 
+    def test_no_valuation_without_rate_of_the_day(self):
+        data = crypto([lot("2025-01-01", 1, 2000)], currency="usd")
+        data["fxRates"] = {}
+        r = run_js(data, self.KPI)
+        self.assertEqual(r["spot"], ["2,000.00 €", "—", "—", "—"])
+        self.assertEqual(r["dash"], r["spot"])
+
+    def test_sold_position_without_rate_does_not_hide_the_valuation(self):
+        data = crypto([lot("2025-01-01", 1, 2000)])
+        data["crypto"].append(position([lot("2025-01-01", 1, 10)], id=2, currency="usd"))
+        data["cryptoTrades"] = [sale(1, "2025-02-01", 1, posId=2)]
+        data["fxRates"] = {}
+        self.assertEqual(run_js(data, self.KPI)["spot"], ["2,000.00 €", "2,500.00 €", "500.00 €", "25.0%"])
+
     def test_breach_does_not_light_the_fx_banner(self):
         data = crypto([lot("2025-01-01", 1, 100)])
         data["cryptoTrades"] = [sale(1, "2025-02-01", 2)]
